@@ -1,0 +1,19 @@
+[package]
+name = "phox"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Experiment: PHP in a Wasmtime sandbox, with permissions"
+
+[dependencies]
+wasmtime = { version = "52.0.1", features = ["component-model", "async", "pooling-allocator", "gc"] }
+wasmtime-wasi = "52.0.1"
+wasmtime-wizer = { version = "52.0.1", features = ["component-model", "wasmtime"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "net", "time", "sync", "signal"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+clap = { version = "4", features = ["derive"] }
+
+[profile.release]
+debug = 1

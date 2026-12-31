@@ -1,0 +1,46 @@
+package phox:php@0.1.0;
+
+/// Everything PHP may ask of phox beyond plain WASI.
+interface host {
+  /// php.ini contents. Read once, while the snapshot is being made.
+  ini: func() -> string;
+  /// PHP's error log. Bytes, as PHP strings need not be UTF-8.
+  log: func(message: list<u8>);
+  /// set_time_limit() and max_execution_time. 0 means "as long as the operator allows".
+  set-timeout: func(seconds: u32);
+}
+
+interface types {
+  /// PHP strings need not be UTF-8, so values are bytes.
+  record field { name: string, value: list<u8> }
+
+  record request {
+    method: string,
+    uri: string,
+    query: string,
+    /// Absolute path of the PHP file to run, as the guest sees it.
+    script: string,
+    headers: list<field>,
+    /// Extra $_SERVER entries.
+    server: list<field>,
+    body: list<u8>,
+  }
+
+  record response {
+    status: u16,
+    headers: list<field>,
+    body: list<u8>,
+  }
+}
+
+world php {
+  use types.{request, response};
+  import host;
+
+  /// Start the engine (PHP's module startup). Call once.
+  export init: func();
+  /// Run one request from start to end.
+  export handle: func(req: request) -> response;
+  /// Drop every host handle that libc caches, so memory can be snapshotted.
+  export seal: func();
+}
