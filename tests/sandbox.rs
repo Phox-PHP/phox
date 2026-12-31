@@ -141,6 +141,7 @@ fn runaway_scripts_end() {
         ("--timeout=0.5", "ini_set('pcre.backtrack_limit', PHP_INT_MAX); preg_match('/^(a+)+$/', str_repeat('a', 40).'b');"),
         ("--timeout=20", "set_time_limit(1); while (true);"),
     ];
+    run(&d, &[], ""); // compiles PHP if nothing has yet, which is not part of the limit
     for (arg, php) in cases {
         let start = Instant::now();
         assert_eq!(run(&d, &[arg], php).status.code(), Some(124), "{php}");
