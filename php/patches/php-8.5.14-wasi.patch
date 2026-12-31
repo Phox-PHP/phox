@@ -104,8 +104,32 @@ index 3796f1c5..30b2f708 100644
  # define ZEND_ENABLE_ZVAL_LONG64 1
  #endif
  
+diff --git a/ext/opcache/ZendAccelerator.h b/ext/opcache/ZendAccelerator.h
+index c481c387..142f3878 100644
+--- a/ext/opcache/ZendAccelerator.h
++++ b/ext/opcache/ZendAccelerator.h
+@@ -53,6 +53,19 @@
+ #include "zend_API.h"
+ 
+ #include "Optimizer/zend_optimizer.h"
++#ifdef __wasi__
++/* PHOX: an instance is one thread with private memory. Nobody to lock out. */
++# include <fcntl.h>
++static inline int phox_accel_fcntl(int cmd, struct flock *lock)
++{
++	if (cmd == F_GETLK) {
++		lock->l_type = F_UNLCK;
++	}
++	return 0;
++}
++# define fcntl(fd, cmd, lock) phox_accel_fcntl(cmd, lock)
++#endif
++
+ #include "zend_accelerator_hash.h"
+ #include "zend_accelerator_debug.h"
+ 
 diff --git a/ext/opcache/zend_shared_alloc.c b/ext/opcache/zend_shared_alloc.c
-index 3167e402..e9d47f32 100644
+index 3167e402..057c383f 100644
 --- a/ext/opcache/zend_shared_alloc.c
 +++ b/ext/opcache/zend_shared_alloc.c
 @@ -89,6 +89,13 @@ void zend_shared_alloc_create_lock(char *lockfile_path)
@@ -113,7 +137,7 @@ index 3167e402..e9d47f32 100644
  	int val;
  
 +#ifdef __wasi__
-+	/* PHOX: an instance is one thread with private memory. Nobody to lock out. */
++	/* PHOX: see phox_accel_fcntl(). */
 +	(void) val;
 +	(void) lockfile_path;
 +	return;
@@ -122,6 +146,18 @@ index 3167e402..e9d47f32 100644
  #ifdef ZTS
  	zts_lock = tsrm_mutex_alloc();
  #endif
+@@ -124,9 +131,11 @@ void zend_shared_alloc_create_lock(char *lockfile_path)
+ 		zend_accel_error(ACCEL_LOG_WARNING, "Unable to change opcache lock file permissions in %s: %s (%d)", lockfile_path, strerror(errno), errno);
+ 	}
+ 
++#ifndef __wasi__
+ 	val = fcntl(lock_file, F_GETFD, 0);
+ 	val |= FD_CLOEXEC;
+ 	fcntl(lock_file, F_SETFD, val);
++#endif
+ 
+ 	unlink(lockfile_name);
+ }
 diff --git a/ext/random/csprng.c b/ext/random/csprng.c
 index 73832d7d..813820e5 100644
 --- a/ext/random/csprng.c
