@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::path::Path;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use wasmtime::component::{Component, HasSelf, InstancePre, Linker, ResourceTable};
@@ -103,6 +105,27 @@ pub struct BuildTimes {
 pub struct Instance {
     store: Store<State>,
     php: Php,
+    _tmp: Option<TempDir>,
+}
+
+/// A directory that goes away with its instance.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = format!("phox-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let dir = std::env::temp_dir().join(name);
+        // Fails if it exists, so nobody else can have prepared it for us.
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).context("cannot make a temporary directory")?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 pub fn engine(grants: &Grants) -> Result<Engine> {
@@ -191,7 +214,7 @@ impl Sandbox {
 
         let start = Instant::now();
         let bytes = if mode == Mode::Clone {
-            let mut store = store(&engine, &grants, &ini, false)?;
+            let mut store = store(&engine, &grants, &ini, false, None)?;
             let snapshot = Wizer::new()
                 .init_func("seal")
                 .keep_init_func(true) // the component still refers to it
@@ -231,12 +254,13 @@ impl Sandbox {
     }
 
     pub async fn instance(&self) -> Result<Instance> {
-        let mut store = store(&self.engine, &self.grants, &self.ini, true)?;
+        let tmp = if self.grants.allow_tmp { Some(TempDir::new()?) } else { None };
+        let mut store = store(&self.engine, &self.grants, &self.ini, true, tmp.as_ref())?;
         let php = self.pre.instantiate_async(&mut store).await?;
         if !self.snapshotted {
             php.call_init(&mut store).await?;
         }
-        Ok(Instance { store, php })
+        Ok(Instance { store, php, _tmp: tmp })
     }
 }
 
@@ -253,12 +277,15 @@ impl Instance {
     }
 }
 
-fn store(engine: &Engine, grants: &Grants, ini: &str, live: bool) -> Result<Store<State>> {
+fn store(engine: &Engine, grants: &Grants, ini: &str, live: bool, tmp: Option<&TempDir>) -> Result<Store<State>> {
     let net = Arc::new(NetPolicy::new(if live { &grants.allow_net } else { &[] }));
     let mut wasi = WasiCtxBuilder::new();
     for (dir, write) in grants.dirs()? {
         let perms = if write { FsPerms::ReadWrite } else { FsPerms::ReadOnly };
         wasi.preopened_dir(&dir, dir.to_string_lossy(), perms)?;
+    }
+    if let Some(tmp) = tmp {
+        wasi.preopened_dir(&tmp.0, "/tmp", FsPerms::ReadWrite)?;
     }
     // Secrets and the network are for real requests. They have no place in a snapshot.
     if live {

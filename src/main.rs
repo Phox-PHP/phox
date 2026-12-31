@@ -79,7 +79,7 @@ fn ini(grants: &Grants, extra: &str) -> String {
          opcache.enable=1\nopcache.memory_consumption=64\nopcache.interned_strings_buffer=8\n\
          opcache.max_accelerated_files=20000\n\
          opcache.validate_timestamps=0\nopcache.file_update_protection=0\n\
-         realpath_cache_size=4M\nrealpath_cache_ttl=86400\n{extra}\n"
+         sys_temp_dir=/tmp\nrealpath_cache_size=4M\nrealpath_cache_ttl=86400\n{extra}\n"
     );
     for line in &grants.ini {
         ini.push_str(line);

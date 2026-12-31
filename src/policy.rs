@@ -26,6 +26,10 @@ pub struct Grants {
     #[arg(long, value_name = "DIR", value_delimiter = ',')]
     pub allow_write: Vec<PathBuf>,
 
+    /// Give every request an empty /tmp of its own. Uploads need it.
+    #[arg(long)]
+    pub allow_tmp: bool,
+
     /// Let PHP connect to this host. Without a port, to every port.
     #[arg(long, value_name = "HOST[:PORT]", value_delimiter = ',')]
     pub allow_net: Vec<NetGrant>,
