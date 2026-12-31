@@ -139,8 +139,12 @@ impl NetPolicy {
     }
 
     pub fn allows(&self, addr: SocketAddr, use_: SocketAddrUse) -> bool {
-        if !matches!(use_, SocketAddrUse::TcpConnect) {
-            return false; // no listening, no UDP
+        match use_ {
+            SocketAddrUse::TcpConnect => {}
+            // The OS picks a local port for every outgoing connection, and that counts as
+            // a bind. It is harmless alone: to listen takes a check of its own.
+            SocketAddrUse::TcpBind => return addr.ip().is_unspecified() && addr.port() == 0,
+            _ => return false, // no listening, no UDP
         }
         let ip = addr.ip().to_canonical();
         let port_ok = |port: Option<u16>| port.is_none_or(|p| p == addr.port());
@@ -266,7 +270,11 @@ mod tests {
     #[test]
     fn only_outgoing_tcp() {
         let p = policy(&["127.0.0.1"]);
+        let any = "0.0.0.0:0".parse().unwrap();
+        assert!(p.allows(any, SocketAddrUse::TcpBind));
+        assert!(!p.allows(any, SocketAddrUse::TcpListen));
         assert!(!p.allows("127.0.0.1:80".parse().unwrap(), SocketAddrUse::TcpBind));
-        assert!(!p.allows("127.0.0.1:80".parse().unwrap(), SocketAddrUse::UdpOutgoingDatagram));
+        assert!(!p.allows("127.0.0.1:80".parse().unwrap(), SocketAddrUse::TcpListen));
+        assert!(!p.allows("127.0.0.1:80".parse().unwrap(), SocketAddrUse::UdpSend));
     }
 }

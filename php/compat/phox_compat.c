@@ -55,7 +55,7 @@ int gethostbyname_r(const char *name, struct hostent *h, char *buf, size_t len, 
 
 	*result = NULL;
 	if (len < sizeof(*d) + strlen(name) + 1) {
-		return ERANGE;
+		return errno = ERANGE;
 	}
 	if (getaddrinfo(name, NULL, &hints, &found)) {
 		*err = HOST_NOT_FOUND;

@@ -30,6 +30,8 @@ interface types {
     status: u16,
     headers: list<field>,
     body: list<u8>,
+    /// What the `php` command would exit with: 255 after a fatal error.
+    exit-status: u8,
   }
 }
 

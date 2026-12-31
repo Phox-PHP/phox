@@ -1,6 +1,7 @@
 //! The engine, the snapshot, and the instances that requests run in.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -158,17 +159,42 @@ fn linker(engine: &Engine) -> Result<Linker<State>> {
 
 impl Sandbox {
     /// Start PHP, let it serve `warmup`, and freeze it there.
-    pub async fn new(wasm: &Path, grants: Grants, ini: String, warmup: &[Request], mode: Mode) -> Result<Self> {
+    ///
+    /// With `cache`, the compiled result is kept in that directory. Only use it if the result
+    /// depends on nothing but the arguments, so not after a warm-up that ran an app.
+    pub async fn new(
+        wasm: &Path,
+        grants: Grants,
+        ini: String,
+        warmup: &[Request],
+        mode: Mode,
+        cache: Option<&Path>,
+    ) -> Result<Self> {
         let engine = engine(&grants)?;
         let linker = linker(&engine)?;
         let bytes = std::fs::read(wasm).with_context(|| format!("cannot read {}", wasm.display()))?;
         let mut built = BuildTimes::default();
+
+        let cached = cache.map(|dir| {
+            let mut h = std::hash::DefaultHasher::new();
+            (&bytes, &ini, mode as u8).hash(&mut h);
+            engine.precompile_compatibility_hash().hash(&mut h);
+            dir.join(format!("{:016x}.cwasm", h.finish()))
+        });
+        if let Some(file) = cached.as_deref().filter(|f| f.is_file()) {
+            // SAFETY: this is machine code that phox wrote. Whoever can write to the cache
+            // directory can run code as us, so it has to be as private as phox itself.
+            let component = unsafe { Component::deserialize_file(&engine, file)? };
+            let pre = PhpPre::new(linker.instantiate_pre(&component)?)?;
+            return Ok(Self { pre, engine, snapshotted: mode == Mode::Clone, grants, ini, built });
+        }
 
         let start = Instant::now();
         let bytes = if mode == Mode::Clone {
             let mut store = store(&engine, &grants, &ini, false)?;
             let snapshot = Wizer::new()
                 .init_func("seal")
+                .keep_init_func(true) // the component still refers to it
                 .run_component(&mut store, &bytes, async |store, component| {
                     let instance = linker.instantiate_async(&mut *store, component).await?;
                     let php = Php::new(&mut *store, &instance)?;
@@ -193,6 +219,13 @@ impl Sandbox {
         let start = Instant::now();
         let component = Component::new(&engine, &bytes)?;
         built.compile = start.elapsed();
+        if let Some(file) = cached {
+            // Rename into place, as another phox may be doing the same.
+            let temp = file.with_extension(std::process::id().to_string());
+            std::fs::create_dir_all(file.parent().unwrap())?;
+            std::fs::write(&temp, component.serialize()?)?;
+            std::fs::rename(temp, file)?;
+        }
         let pre: InstancePre<State> = linker.instantiate_pre(&component)?;
         Ok(Self { pre: PhpPre::new(pre)?, engine, snapshotted: mode == Mode::Clone, grants, ini, built })
     }

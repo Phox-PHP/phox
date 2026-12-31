@@ -12,6 +12,7 @@
 #include "php_main.h"
 #include "php_variables.h"
 #include "zend_stream.h"
+#include <wasi/libc-environ.h>
 #include <wasi/libc.h>
 #include "bindings/php.h"
 
@@ -209,6 +210,7 @@ void exports_php_handle(php_request_t *req, php_response_t *ret)
 		}
 	} zend_catch {
 	} zend_end_try();
+	ret->exit_status = EG(exit_status);
 	php_request_shutdown(NULL);
 
 	SG(server_context) = NULL;
@@ -232,4 +234,6 @@ void exports_php_seal(void)
 {
 	/* Host handles do not survive a snapshot. libc opens them again on demand. */
 	__wasilibc_reset_preopens();
+	/* The environment is empty until now. Real requests read their own. */
+	__wasilibc_deinitialize_environ();
 }

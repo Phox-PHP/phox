@@ -197,7 +197,7 @@ async fn answer(site: &Site, peer: SocketAddr, req: hyper::Request<Incoming>) ->
             reply
         }
         Err(e) if e.is::<TimedOut>() => {
-            eprintln!("phox: {uri}: {e}");
+            eprintln!("phox: {uri}: {TimedOut}");
             plain(504, "Time limit reached")
         }
         Err(e) => {

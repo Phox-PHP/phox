@@ -135,3 +135,20 @@ index 73832d7d..813820e5 100644
  	/*
  	 * OpenBSD until there is a valid equivalent
  	 * or NetBSD before the 10.x release
+diff --git a/main/streams/xp_socket.c b/main/streams/xp_socket.c
+index 558463c5..8ae7da1e 100644
+--- a/main/streams/xp_socket.c
++++ b/main/streams/xp_socket.c
+@@ -380,6 +380,12 @@ static int php_sockop_set_option(php_stream *stream, int option, int value, void
+ 						alive = 0;
+ 					} else if (0 > ret) {
+ 						int err = php_socket_errno();
++#ifdef __wasi__
++						/* wasi-libc cannot peek. The next read will notice a dead peer. */
++						if (err == EOPNOTSUPP) {
++							err = EWOULDBLOCK;
++						}
++#endif
+ 						if (err != EWOULDBLOCK && err != EMSGSIZE && err != EAGAIN) {
+ 							/* there was an unrecoverable error */
+ 							alive = 0;
