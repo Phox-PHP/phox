@@ -1,6 +1,6 @@
 /* Force-included into every PHP file. Declares the Unix calls that WASI has no
- * notion of; phox_compat.c makes each one fail with ENOSYS. The sandbox does not
- * filter these: there is no import behind them, so there is nothing to bypass. */
+ * notion of. phox_compat.c makes them fail, or answer something harmless. The sandbox
+ * does not filter these: there is no import behind them, so there is nothing to bypass. */
 #ifndef PHOX_COMPAT_H
 #define PHOX_COMPAT_H
 #ifndef __ASSEMBLER__

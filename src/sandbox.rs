@@ -10,11 +10,10 @@ use std::time::{Duration, Instant};
 
 use wasmtime::component::{Component, HasSelf, InstancePre, Linker, ResourceTable};
 use wasmtime::{
-    Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig, Result, Store,
+    Config, Enabled, Engine, InstanceAllocationStrategy, Module, PoolingAllocationConfig, Ref, Result, Store,
     StoreLimits, StoreLimitsBuilder, UpdateDeadline, bail, error::Context,
 };
 use wasmtime_wasi::p2::bindings::sockets::ip_name_lookup;
-use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
 use wasmtime_wasi::sockets::WasiSocketsCtxView;
 use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wizer::Wizer;
@@ -60,7 +59,12 @@ impl bindings::phox::php::host::Host for State {
         self.ini.clone()
     }
     fn log(&mut self, message: Vec<u8>) {
-        eprintln!("[php] {}", String::from_utf8_lossy(&message));
+        // The script chose these bytes. They must not forge log lines or talk to the terminal.
+        let mut line = String::from("[php] ");
+        for c in String::from_utf8_lossy(&message).chars() {
+            if c.is_control() { line.extend(c.escape_default()) } else { line.push(c) }
+        }
+        eprintln!("{line}");
     }
     fn set_timeout(&mut self, seconds: u32) {
         self.php_deadline = (seconds > 0).then(|| Instant::now() + Duration::from_secs(seconds.into()));
@@ -91,6 +95,8 @@ pub struct Sandbox {
     engine: Engine,
     pre: PhpPre<State>,
     snapshotted: bool,
+    /// Run by a person in a terminal, who wants to see what PHP writes to php://stderr.
+    interactive: bool,
     grants: Grants,
     ini: String,
     pub built: BuildTimes,
@@ -128,8 +134,48 @@ impl Drop for TempDir {
     }
 }
 
-pub fn engine(grants: &Grants) -> Result<Engine> {
-    let memory = grants.memory << 20;
+/// Start an engine, with the fast way to clean up between requests if it can be trusted.
+///
+/// Wasmtime can ask Linux which pages an instance wrote (PAGEMAP_SCAN) and restore only
+/// those. Since Linux 7.3 the answer is always "none", and Wasmtime 52 believes it: the next
+/// instance then starts with the memory of the last one. That is the worst thing that can
+/// happen here, so phox does not go by versions. It looks.
+/// https://github.com/bytecodealliance/wasmtime/issues/15395
+///
+/// Without `recycle`, nothing runs after the first request, and there is nothing to check.
+pub fn engine(grants: &Grants, recycle: bool) -> Result<Engine> {
+    let mut engine = None;
+    if recycle && PoolingAllocationConfig::is_pagemap_scan_available() {
+        let fast = new_engine(grants, Enabled::Yes)?;
+        if recycles_cleanly(&fast)? {
+            engine = Some(fast);
+        } else {
+            eprintln!("phox: dirty-page tracking does not work on this kernel, using the slower reset");
+        }
+    }
+    let engine = match engine {
+        Some(engine) => engine,
+        None => {
+            let slow = new_engine(grants, Enabled::No)?;
+            if recycle && !recycles_cleanly(&slow)? {
+                bail!("memory survives from one instance to the next, refusing to run");
+            }
+            slow
+        }
+    };
+
+    let ticker = engine.weak();
+    std::thread::spawn(move || {
+        while let Some(engine) = ticker.upgrade() {
+            engine.increment_epoch();
+            drop(engine);
+            std::thread::sleep(TICK);
+        }
+    });
+    Ok(engine)
+}
+
+fn new_engine(grants: &Grants, pagemap_scan: Enabled) -> Result<Engine> {
     let mut pool = PoolingAllocationConfig::default();
     pool.total_component_instances(256)
         .total_core_instances(1024)
@@ -138,9 +184,10 @@ pub fn engine(grants: &Grants) -> Result<Engine> {
         .total_stacks(256)
         .max_component_instance_size(4 << 20)
         .max_core_instance_size(4 << 20)
-        .max_memory_size(memory)
+        .max_memory_size(grants.memory << 20)
         .table_elements(100_000)
-        // Reset this much with memset instead of madvise + page faults.
+        // Up to this much is copied back instead of dropped and faulted in again.
+        .pagemap_scan(pagemap_scan)
         .linear_memory_keep_resident(4 << 20)
         .table_keep_resident(1 << 20);
 
@@ -153,17 +200,46 @@ pub fn engine(grants: &Grants) -> Result<Engine> {
         .epoch_interruption(true)
         .max_wasm_stack(8 << 20)
         .async_stack_size(10 << 20);
-    let engine = Engine::new(&config)?;
+    Engine::new(&config)
+}
 
-    let ticker = engine.weak();
-    std::thread::spawn(move || {
-        while let Some(engine) = ticker.upgrade() {
-            engine.increment_epoch();
-            drop(engine);
-            std::thread::sleep(TICK);
+/// Dirty an instance, drop it, and see whether the next one starts pristine.
+fn recycles_cleanly(engine: &Engine) -> Result<bool> {
+    let module = Module::new(
+        engine,
+        r#"(module
+            (memory (export "memory") 128)
+            (table (export "table") 4096 funcref)
+            (func (export "func"))
+            (data (i32.const 1048576) "image"))"#,
+    )?;
+    const IMAGE: std::ops::Range<usize> = 1048576..1048581;
+    for _ in 0..4 {
+        let mut store = Store::new(engine, ());
+        let instance = wasmtime::Instance::new(&mut store, &module, &[])?;
+        let memory = instance.get_memory(&mut store, "memory").unwrap();
+        let table = instance.get_table(&mut store, "table").unwrap();
+        let func = instance.get_func(&mut store, "func").unwrap();
+
+        let bytes = memory.data(&store);
+        let zeros = |b: &[u8]| b.iter().all(|&b| b == 0);
+        if &bytes[IMAGE] != b"image" || !zeros(&bytes[..IMAGE.start]) || !zeros(&bytes[IMAGE.end..]) {
+            return Ok(false);
         }
-    });
-    Ok(engine)
+        for i in 0..table.size(&store) {
+            if !matches!(table.get(&mut store, i), Some(Ref::Func(None))) {
+                return Ok(false);
+            }
+        }
+
+        // Some pages alone, some in a row, some only read before.
+        memory.data_mut(&mut store).iter_mut().step_by(3 * 4096).for_each(|b| *b = 0x5a);
+        memory.data_mut(&mut store)[IMAGE.start - 9000..IMAGE.end + 9000].fill(0x5a);
+        for i in (0..table.size(&store)).step_by(7) {
+            table.set(&mut store, i, Ref::Func(Some(func)))?;
+        }
+    }
+    Ok(true)
 }
 
 fn linker(engine: &Engine) -> Result<Linker<State>> {
@@ -183,8 +259,8 @@ fn linker(engine: &Engine) -> Result<Linker<State>> {
 impl Sandbox {
     /// Start PHP, let it serve `warmup`, and freeze it there.
     ///
-    /// With `cache`, the compiled result is kept in that directory. Only use it if the result
-    /// depends on nothing but the arguments, so not after a warm-up that ran an app.
+    /// With `cache`, for a single run, the compiled result is kept in that directory. It must
+    /// depend on nothing but the arguments, so not on a warm-up that ran an app.
     pub async fn new(
         wasm: &Path,
         grants: Grants,
@@ -193,7 +269,7 @@ impl Sandbox {
         mode: Mode,
         cache: Option<&Path>,
     ) -> Result<Self> {
-        let engine = engine(&grants)?;
+        let engine = engine(&grants, cache.is_none())?;
         let linker = linker(&engine)?;
         let bytes = std::fs::read(wasm).with_context(|| format!("cannot read {}", wasm.display()))?;
         let mut built = BuildTimes::default();
@@ -209,12 +285,12 @@ impl Sandbox {
             // directory can run code as us, so it has to be as private as phox itself.
             let component = unsafe { Component::deserialize_file(&engine, file)? };
             let pre = PhpPre::new(linker.instantiate_pre(&component)?)?;
-            return Ok(Self { pre, engine, snapshotted: mode == Mode::Clone, grants, ini, built });
+            return Ok(Self { pre, engine, snapshotted: mode == Mode::Clone, interactive: cache.is_some(), grants, ini, built });
         }
 
         let start = Instant::now();
         let bytes = if mode == Mode::Clone {
-            let mut store = store(&engine, &grants, &ini, false, None)?;
+            let mut store = store(&engine, &grants, &ini, false, false, None)?;
             let snapshot = Wizer::new()
                 .init_func("seal")
                 .keep_init_func(true) // the component still refers to it
@@ -249,13 +325,16 @@ impl Sandbox {
             std::fs::write(&temp, component.serialize()?)?;
             std::fs::rename(temp, file)?;
         }
+        // The compiler used hundreds of MiB, and malloc keeps them unless told otherwise.
+        // SAFETY: no preconditions.
+        unsafe { libc::malloc_trim(0) };
         let pre: InstancePre<State> = linker.instantiate_pre(&component)?;
-        Ok(Self { pre: PhpPre::new(pre)?, engine, snapshotted: mode == Mode::Clone, grants, ini, built })
+        Ok(Self { pre: PhpPre::new(pre)?, engine, snapshotted: mode == Mode::Clone, interactive: cache.is_some(), grants, ini, built })
     }
 
     pub async fn instance(&self) -> Result<Instance> {
         let tmp = if self.grants.allow_tmp { Some(TempDir::new()?) } else { None };
-        let mut store = store(&self.engine, &self.grants, &self.ini, true, tmp.as_ref())?;
+        let mut store = store(&self.engine, &self.grants, &self.ini, true, self.interactive, tmp.as_ref())?;
         let php = self.pre.instantiate_async(&mut store).await?;
         if !self.snapshotted {
             php.call_init(&mut store).await?;
@@ -277,7 +356,14 @@ impl Instance {
     }
 }
 
-fn store(engine: &Engine, grants: &Grants, ini: &str, live: bool, tmp: Option<&TempDir>) -> Result<Store<State>> {
+fn store(
+    engine: &Engine,
+    grants: &Grants,
+    ini: &str,
+    live: bool,
+    interactive: bool,
+    tmp: Option<&TempDir>,
+) -> Result<Store<State>> {
     let net = Arc::new(NetPolicy::new(if live { &grants.allow_net } else { &[] }));
     let mut wasi = WasiCtxBuilder::new();
     for (dir, write) in grants.dirs()? {
@@ -294,9 +380,9 @@ fn store(engine: &Engine, grants: &Grants, ini: &str, live: bool, tmp: Option<&T
                 wasi.env(name, value);
             }
         }
+    }
+    if interactive {
         wasi.inherit_stderr();
-    } else {
-        wasi.stderr(MemoryOutputPipe::new(1 << 20));
     }
     let check = net.clone();
     wasi.allow_tcp(true).allow_udp(false).allow_ip_name_lookup(true).socket_addr_check(move |addr, use_| {
@@ -328,4 +414,20 @@ fn store(engine: &Engine, grants: &Grants, ini: &str, live: bool, tmp: Option<&T
         Ok(UpdateDeadline::Yield(1))
     });
     Ok(store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phox_only_settles_on_an_engine_that_recycles_cleanly() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            grants: Grants,
+        }
+        let grants = <Cli as clap::Parser>::parse_from(["phox"]).grants;
+        assert!(recycles_cleanly(&engine(&grants, true).unwrap()).unwrap());
+    }
 }

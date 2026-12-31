@@ -1,4 +1,4 @@
-/* syslog() goes to stderr, which the host captures. Values are Linux's. */
+/* syslog() does nothing. PHP's own log goes to the host. Values are Linux's. */
 #ifndef PHOX_SYSLOG_H
 #define PHOX_SYSLOG_H
 #include <stdarg.h>
