@@ -1,0 +1,40 @@
+name: Test
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  licences:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: fsfe/reuse-action@676e2d560c9a403aa252096d99fcab3e1132b0f5 # v6.0.0
+
+  # Only what needs no PHP. The tests in tests/ need a box from Phox-PHP/components.
+  phox:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: cargo-${{ hashFiles('Cargo.lock', 'rules/Cargo.lock') }}
+          path: |
+            ~/.cargo/registry
+            target
+            .build/rules
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo build --release --locked --all-targets
+      - run: rules/build.sh
+      - run: cargo test --release --locked --bins

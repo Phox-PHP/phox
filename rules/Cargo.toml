@@ -7,6 +7,7 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 description = "The box that the operator's rules run in"
+license = "Apache-2.0"
 
 [lib]
 crate-type = ["cdylib"]

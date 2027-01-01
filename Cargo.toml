@@ -3,7 +3,9 @@ name = "phox"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "Experiment: PHP in a Wasmtime sandbox, with permissions"
+description = "Runs PHP in a WebAssembly sandbox, with permissions"
+license = "Apache-2.0"
+repository = "https://github.com/Phox-PHP/phox"
 
 [dependencies]
 wasmtime = { version = "52.0.1", features = ["component-model", "async", "pooling-allocator", "gc"] }

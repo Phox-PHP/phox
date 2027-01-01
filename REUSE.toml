@@ -1,0 +1,12 @@
+# Who owns what, and under which licence: https://reuse.software
+version = 1
+
+[[annotations]]
+path = "**"
+SPDX-FileCopyrightText = "2027 Phox contributors"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = "vendor/wasmtime-wizer/**"
+SPDX-FileCopyrightText = "The Wizer and Wasmtime project developers"
+SPDX-License-Identifier = "Apache-2.0 WITH LLVM-exception"

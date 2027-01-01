@@ -1,16 +1,16 @@
-# phox: Wasmtime experiment
+# phox
 
 PHP is hard to make safe, so this makes its surroundings safe instead. PHP 7.4 or 8.5 is compiled
 to WebAssembly and runs inside a Rust program that embeds [Wasmtime](https://wasmtime.dev).
 The script gets nothing by default. It can read a file, reach a host or see a variable only if
 you grant it, and there is no way to start a process at all.
 
-This is an experiment to find out if the idea holds. It is not ready to protect anything.
+This is an early experiment. It is not ready to protect anything.
 
 ## Try it
 
 ```sh
-# x86-64 Linux, a few minutes. PHP and curl come from the repository next to this one.
+# x86-64 Linux, a few minutes. PHP and curl come from Phox-PHP/components, next to this repository.
 (cd ../components && toolchain/fetch.sh && curl/build.sh && php/build.sh 8.5)
 ../components/box.sh 8.5 .build/box
 rules/build.sh                                                    # only for --rules
@@ -62,7 +62,7 @@ can stay in the snapshot. Only warm up with pages that anyone may see.
 - `src/database.rs`: the database grants and the connections that outlive a request.
   `src/mysql.rs`: the client side of MySQL's protocol. Neither has any `unsafe`.
 - `wit/phox.wit`: the interface to PHP. `wit/tls/tls.wit`: the one to curl. The other side of both,
-  and the changes to PHP itself, are in `../components`.
+  and the changes to PHP itself, are in [components](https://github.com/Phox-PHP/components).
 - `vendor/wasmtime-wizer/`: Wizer 52.0.1, which takes the snapshot, with one line changed. It
   cannot snapshot a box made of parts otherwise ([#15831][15831]).
 
