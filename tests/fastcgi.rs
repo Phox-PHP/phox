@@ -246,5 +246,10 @@ fn http_is_not_fastcgi() {
     let d = Dir::new();
     let s = Server::new(&d, &["--fastcgi"], "echo 'front';");
     assert_eq!(s.get("/"), "");
-    assert!(s.log().contains("this is not FastCGI"), "{}", s.log());
+    // The connection ends before the log says why.
+    let start = Instant::now();
+    while !s.log().contains("this is not FastCGI") {
+        assert!(start.elapsed() < Duration::from_secs(10), "{}", s.log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
