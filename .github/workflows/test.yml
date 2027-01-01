@@ -19,9 +19,36 @@ jobs:
           persist-credentials: false
       - uses: fsfe/reuse-action@676e2d560c9a403aa252096d99fcab3e1132b0f5 # v6.0.0
 
-  phox:
+  build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 30
+    outputs:
+      php: ${{ steps.php.outputs.versions }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: &key cargo-${{ hashFiles('Cargo.lock', 'rules/Cargo.lock') }}
+          path: &path |
+            ~/.cargo/registry
+            target
+            .build/rules
+      - run: rustup target add wasm32-unknown-unknown
+      - run: rules/build.sh
+      - run: cargo build --release --locked --all-targets
+      - id: php
+        run: echo "versions=$(./test.sh list | jq -Rnc '[inputs]')" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ${{ fromJSON(needs.build.outputs.php) }}
     services:
       mysql:
         image: mysql:8.4
@@ -34,16 +61,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: cargo-${{ hashFiles('Cargo.lock', 'rules/Cargo.lock') }}
-          path: |
-            ~/.cargo/registry
-            target
-            .build/rules
+          key: *key
+          path: *path
       - run: rustup target add wasm32-unknown-unknown
       - run: rules/build.sh
-      - run: cargo build --release --locked --all-targets
-      - run: ./test.sh
+      - run: ./test.sh "$PHP"
         env:
+          PHP: ${{ matrix.php }}
           PHOX_TEST_DB: mysql://root:s3cret@127.0.0.1:3306/test
