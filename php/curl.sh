@@ -24,9 +24,11 @@ CPPFLAGS="$CPPFLAGS -I$OUT/include -I$ROOT/php/curl -DCURL_HAVE_MD5 -DUSE_GNUTLS
 make -j"$(nproc)" -C lib
 $CC $CFLAGS -c "$BUILD/bindings/tls.c" -o parts/phox_tls.o
 $CC $CFLAGS -c "$ROOT/php/curl/phox_hash.c" -o parts/phox_hash.o
-# PHP is compiled against these headers.
+cp "$BUILD/bindings/tls_component_type.o" parts/
+"$AR" r lib/.libs/libcurl.a parts/*.o
+# PHP is compiled against these headers, and its configure tries the library.
 make -C lib install && make -C include install && make install-pkgconfigDATA
-cd parts && "$AR" x ../lib/.libs/libcurl.a
+rm parts/* && cd parts && "$AR" x ../lib/.libs/libcurl.a
 $CC $CFLAGS -shared -Wl,--experimental-pic -Wl,--no-gc-sections -Wl,--export-dynamic \
-  ./*.o "$BUILD/bindings/tls_component_type.o" $LDFLAGS -Wno-unused-command-line-argument -o "$BOX/libcurl.so"
+  ./*.o $LDFLAGS -Wno-unused-command-line-argument -o "$BOX/libcurl.so"
 ls -la "$BOX/libcurl.so"
