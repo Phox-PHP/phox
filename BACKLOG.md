@@ -31,7 +31,7 @@ plugins from the admin page needs more than that, and there is no answer to that
 - **PHP files that are new** since the warm-up are compiled for each request, and a new snapshot
   only has them if a `--warmup` page uses them. The warm-up could follow what visitors ask for.
 - **Deploys that switch a symbolic link** are not noticed, as the old files stay as they are.
-- **Large sites.** Each request looks at every file in the snapshot, at 1.4 µs each. inotify
+- **Large sites.** Each request looks at every file in the snapshot. inotify
   would tell phox instead, though not on every file system.
 - **Cheaper snapshots.** The compiler starts from scratch each time, though only the data is
   new and the code is the same. Wasmtime can cache compiled functions.
@@ -54,5 +54,5 @@ plugins from the admin page needs more than that, and there is no answer to that
 
 ## Speed
 
-- Cloning a box made of parts takes 200 µs, and a box in one file 26 µs. Most likely that is
+- Cloning a box made of parts takes longer than cloning one in a single file. Most likely that is
   the table of function pointers, which Wasmtime has to fill in each time.

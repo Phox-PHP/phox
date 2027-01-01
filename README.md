@@ -10,7 +10,7 @@ This is an early experiment. It is not ready to protect anything.
 ## Try it
 
 ```sh
-# x86-64 Linux, a few minutes. PHP and curl come from Phox-PHP/components, next to this repository.
+# For x86-64 Linux. PHP and curl come from Phox-PHP/components, next to this repository.
 (cd ../components && toolchain/fetch.sh && curl/build.sh && php/build.sh 8.5)
 ../components/box.sh 8.5 .build/box
 rules/build.sh                                                    # only for --rules
@@ -70,9 +70,7 @@ can stay in the snapshot. Only warm up with pages that anyone may see.
 
 PHP files may change while phox runs: you deploy, or a plugin writes its settings as PHP. The
 next request already runs the new version. Before each request, phox compares the PHP files in
-the snapshot with those on disk, and PHP compiles the changed ones again. PHP could check them
-itself, but each look out of the box takes 42 µs, and from the outside it takes 1.4 µs. The
-Symfony page below uses 219 files, and has the same speed with and without the check.
+the snapshot with those on disk, and PHP compiles the changed ones again.
 
 As every request starts from the snapshot, every request compiles the changed files. So phox
 takes a new snapshot in the background, with the same warm-up:
@@ -82,19 +80,16 @@ takes a new snapshot in the background, with the same warm-up:
 - but it spends no more than 1% of the time on it.
 
 Requests use the old snapshot until the new one is there. If the warm-up fails, say after a
-broken deploy, the old one stays, and phox tries again later. A new snapshot takes 3 seconds for
-the Symfony page, and up to 10 when all CPUs are busy. It only gets CPU time that requests
-leave, but they still feel it: with 2 connections a request took 14 ms instead of 8, and with
-16 it took 21 instead of 17. None failed.
+broken deploy, the old one stays, and phox tries again later.
 
 ## The parts
 
 PHP, curl and the C library are files of their own in `.build/box`. phox joins them when it
-starts, which takes 50 ms, so each can be replaced without building the others again:
+starts, so each can be replaced without building the others again:
 
 ```sh
 # after importing another version of curl in ../components
-(cd ../components && curl/build.sh) && ../components/box.sh 8.5 .build/box   # 20 seconds
+(cd ../components && curl/build.sh) && ../components/box.sh 8.5 .build/box
 ```
 
 - The same PHP file passed the same tests with curl 8.20.0 and 8.24.0. PHP 8.4 and 8.5 accept
@@ -134,9 +129,6 @@ PHP 8.5.14's own tests for curl: 162 pass in native PHP without TLS and 151 in p
 need something that the box lacks (processes, `/dev/null`, the constant `STDOUT`, Unix sockets),
 or expect lines on stderr in another order.
 
-On this machine, a small HTTPS request on an open connection takes 0.14 ms (native 0.10), and
-large downloads reach 420 MB/s (native 960).
-
 ## Rules
 
 Grants are a list. Rules are code, in the style of [polkit][polkit]:
@@ -174,8 +166,7 @@ The first rule that returns `YES` or `NO` decides. If none does, or one fails, o
 What rules look at was written by the box, so they do not run in phox itself. They run in
 [Boa](https://github.com/boa-dev/boa), a JavaScript engine in Rust, compiled to WebAssembly: a
 second box, which gets nothing but the question, the time and random numbers. Each decision starts
-with a fresh copy of it, so variables do not last. A decision takes 0.35 ms. phox takes 16 MiB
-more memory with rules, and about a second longer to start (`run` only the first time).
+with a fresh copy of it, so variables do not last.
 
 ## Databases
 
@@ -212,61 +203,6 @@ PHP 8.5.14's own tests for this driver, 305 of them, on MySQL 8.4: 294 pass in n
 Doctrine DBAL 4.6 and Laravel's database layer 13.50 gave the same output as in native PHP.
 
 The tests that attack a database need a server of their own: see `tests/database.rs`.
-
-## Measurements
-
-Ryzen 7 5700X, Linux 7.3.9, against native PHP 8.5.14 on the same machine. Medians. The machine
-had other work to do, so differences of a few percent mean nothing.
-
-A Symfony 7.4 page (router, container, Twig, 200 table rows), without HTTP:
-
-| | ms |
-|---|---|
-| start PHP for each request | 113 |
-| clone the snapshot | 4.8 |
-| clone the snapshot, Wasmtime with a fix for [#15395][15395] | 3.4 to 3.6 |
-| reuse one instance, without isolation between requests | 2.9 |
-
-The same page over HTTP (`ab`, native is `php -S` with opcache and 16 workers), requests/s:
-
-| connections | native | phox | phox, Wasmtime with the fix |
-|---|---|---|---|
-| 1 | 674 | 185 | 265 |
-| 16 | 6058 | 1032 | 1836 |
-
-Pure computation, ms:
-
-| | native | phox | |
-|---|---|---|---|
-| function calls | 33 | 154 | 4.7x |
-| floating point loop | 83 | 280 | 3.4x |
-| strings and arrays | 65 | 121 | 1.9x |
-| regular expressions | 2.4 | 33 | 14x (2.1x without PCRE's JIT) |
-
-What the parts cost, against the same PHP in one file without curl:
-
-| | one file | parts |
-|---|---|---|
-| clone the snapshot, µs | 26 | 200 |
-| the Symfony page, ms | 4.6 | 4.8 |
-| function calls, ms | 131 | 154 |
-| floating point loop, ms | 231 | 280 |
-
-A MySQL on the same machine, µs:
-
-| | native | native, persistent | phox |
-|---|---|---|---|
-| connect | 394 | 84 | 35 |
-| 50 prepared queries of one row | 4034 | 4029 | 4907 |
-| fetch 10,000 rows of 6 columns | 6968 | 6660 | 11237 |
-| quote 1000 strings | 71 | 69 | 483 |
-
-A page that connects and reads one row takes 0.98 ms in phox, and one without a database 0.65.
-With 16 at a time that is 2814 and 3209 requests/s. Cleaning happens after the response.
-
-`phox run` on a hello world takes 23 ms, `php` takes 12 ms. `phox serve` takes 240 MiB when idle,
-and 820 MiB with 16 busy connections. After 20 new snapshots under load it had grown from 300
-to 445 MiB, most of it after the first few.
 
 ## What is missing
 
