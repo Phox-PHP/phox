@@ -1,7 +1,8 @@
 # phox
 
-PHP is hard to make safe, so this makes its surroundings safe instead. PHP 7.4 or 8.5 is compiled
-to WebAssembly and runs inside a Rust program that embeds [Wasmtime](https://wasmtime.dev).
+PHP is hard to make safe, so this makes its surroundings safe instead. PHP is compiled to WebAssembly,
+in [versions from 5.3 to 8.6](https://github.com/Phox-PHP/components), and runs inside a Rust program
+that embeds [Wasmtime](https://wasmtime.dev).
 The script gets nothing by default. It can read a file, reach a host or see a variable only if
 you grant it, and there is no way to start a process at all.
 
