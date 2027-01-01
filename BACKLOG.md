@@ -47,6 +47,9 @@ memory with 64-bit addresses.
 ## Network
 
 - **IPv6 for PHP's own streams**, such as `fsockopen()`. curl has it.
+- **`stream_select()` with a timeout of 0** says once too often that a socket has data, just after all of
+  it was read. `while (stream_select(...)) fread(...)` then waits for more. And it says that a file has
+  none. Both come from how the host tells that something is ready.
 - **TLS for PHP's own streams** (`https://` and `ssl://`, so `file_get_contents()` and mail) and for
   database connections. `src/tls.rs` could serve both.
 - **HTTP/2** for curl. With a grant for a site, `src/http.rs` would have to read it too.
