@@ -12,6 +12,7 @@
 #include "php_main.h"
 #include "php_variables.h"
 #include "zend_stream.h"
+#include "ext/opcache/ZendAccelerator.h"
 #include <wasi/libc-environ.h>
 #include <wasi/libc.h>
 #include <wasi/wasip2.h>
@@ -192,7 +193,7 @@ void exports_php_init(void)
 	}
 }
 
-void exports_php_handle(php_request_t *req, php_response_t *ret)
+void exports_php_handle(php_request_t *req, php_list_string_t *changed, php_response_t *ret)
 {
 	const phox_php_types_field_t *type;
 	if (!resumed) {
@@ -226,6 +227,11 @@ void exports_php_handle(php_request_t *req, php_response_t *ret)
 
 	zend_first_try {
 		if (php_request_startup() == SUCCESS) {
+			for (size_t i = 0; i < changed->len; i++) {
+				zend_string *path = zend_string_init((char *) changed->ptr[i].ptr, changed->ptr[i].len, 0);
+				zend_accel_invalidate(path, true);
+				zend_string_release(path);
+			}
 			zend_file_handle file;
 			zend_stream_init_filename(&file, script);
 			file.primary_script = 1;
@@ -252,6 +258,26 @@ void exports_php_handle(php_request_t *req, php_response_t *ret)
 	free(script);
 	free(content_type);
 	php_request_free(req);
+	php_list_string_free(changed);
+}
+
+void exports_php_scripts(php_list_string_t *ret)
+{
+	memset(ret, 0, sizeof(*ret));
+	if (!ZCG(enabled) || !accel_startup_ok || !accel_shared_globals) {
+		return;
+	}
+	zend_accel_hash *hash = &ZCSG(hash);
+	ret->ptr = calloc(hash->num_direct_entries + 1, sizeof(*ret->ptr));
+	for (uint32_t i = 0; i < hash->max_num_entries; i++) {
+		for (zend_accel_hash_entry *e = zend_accel_hash_load_entry(&hash->hash_table[i]); e; e = e->next) {
+			zend_persistent_script *script = zend_accel_hash_direct_data(e);
+			if (script && ret->len < hash->num_direct_entries) {
+				zend_string *name = script->script.filename;
+				php_string_dup_n(&ret->ptr[ret->len++], ZSTR_VAL(name), ZSTR_LEN(name));
+			}
+		}
+	}
 }
 
 void exports_php_seal(void)

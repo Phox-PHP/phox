@@ -1,0 +1,43 @@
+# Backlog
+
+Ideas that are not built yet.
+
+## A URL should not start a PHP file that PHP can write
+
+Most webshells arrive as an upload: `uploads/x.php` is written, then started by its URL. phox
+allows that today, if `uploads/` has `--allow-write`.
+
+"Writable files never run" would be too strict, as WordPress plugins depend on them. What
+matters is how the file is run:
+
+| Plugin | What it writes | How it is used |
+|---|---|---|
+| WP Super Cache 3.1.7 | its settings, `wp-cache-config.php` | included |
+| WP Super Cache, W3 Total Cache 2.11.1 | data in `.php` files that begin with `die()` or `exit` | read |
+| Autoptimize 3.1.18, with "static files" off | CSS and JS wrapped in PHP | **started by URL** |
+| a webshell | `uploads/x.php` | **started by URL** |
+
+So: a URL cannot start a PHP file in a directory that PHP may write, unless another grant says
+so, perhaps `--allow-run DIR`. Including such files still works. `route()` in `src/web.rs`
+picks the file before PHP runs, so nothing in the box can get around it. It must answer 404 and
+not send the source instead.
+
+It does not help against someone who can overwrite a file that the app includes. So grants
+should be narrow, `uploads/` and `cache/` instead of `wp-content/`. Installing and updating
+plugins from the admin page needs more than that, and there is no answer to that yet.
+
+## Changed files
+
+- **PHP files that are new** since the warm-up are compiled for each request, and a new snapshot
+  only has them if a `--warmup` page uses them. The warm-up could follow what visitors ask for.
+- **Deploys that switch a symbolic link** are not noticed, as the old files stay as they are.
+- **Large sites.** Each request looks at every file in the snapshot, at 1.4 µs each. inotify
+  would tell phox instead, though not on every file system.
+- **Cheaper snapshots.** The compiler starts from scratch each time, though only the data is
+  new and the code is the same. Wasmtime can cache compiled functions.
+
+## Speed
+
+- Cloning a box made of parts takes 200 µs, and a box in one file 26 µs. Most likely that is
+  the table of function pointers, which Wasmtime has to fill in each time.
+- [weval](https://github.com/bytecodealliance/weval) could compile PHP's bytecode ahead of time.

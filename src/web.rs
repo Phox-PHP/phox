@@ -18,7 +18,7 @@ use crate::sandbox::{Field, Instance, Mode, Request, Response, Sandbox, TimedOut
 const MAX_BODY: usize = 32 << 20;
 
 pub struct Site {
-    pub sandbox: Sandbox,
+    pub sandbox: Arc<Sandbox>,
     pub docroot: PathBuf,
     pub timeout: Duration,
     pub mode: Mode,

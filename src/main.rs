@@ -1,3 +1,4 @@
+mod changes;
 mod database;
 mod mysql;
 mod parts;
@@ -41,6 +42,10 @@ enum Command {
         site: Site,
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: std::net::SocketAddr,
+        /// Changed PHP files are noticed at once, but compiled for each request. Once they stay
+        /// the same for this long, take a new snapshot that has them. 0 turns that off.
+        #[arg(long, value_name = "SECONDS", default_value_t = 60)]
+        refresh_after: u64,
     },
     /// Time requests without HTTP in the way.
     Bench {
@@ -101,12 +106,12 @@ impl Site {
         self.grants.allow_read.push(app);
         let warmup: Vec<Request> = self.warmup.iter().map(|u| web::get(&docroot, u)).collect::<Result<_>>()?;
         let ini = ini(&self.grants, "");
-        let sandbox = Sandbox::new(&cli_parts(), self.grants.clone(), ini, &warmup, self.mode, None).await?;
+        let (sandbox, times) = Sandbox::new(&cli_parts(), self.grants.clone(), ini, warmup, self.mode, None).await?;
         eprintln!(
             "phox: ready ({:?}, snapshot {:.2?}, compile {:.2?})",
-            self.mode, sandbox.built.snapshot, sandbox.built.compile
+            self.mode, times.snapshot, times.compile
         );
-        Ok(web::Site { sandbox, docroot, timeout: self.grants.timeout(), mode: self.mode, shared: Default::default() })
+        Ok(web::Site { sandbox: Arc::new(sandbox), docroot, timeout: self.grants.timeout(), mode: self.mode, shared: Default::default() })
     }
 }
 
@@ -114,9 +119,12 @@ fn cli_parts() -> PathBuf {
     Cli::parse().parts
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match real_main().await {
+fn main() -> ExitCode {
+    // By default every thread gets a heap of its own, and the compiler's threads leave holes in
+    // theirs. This halves the memory that phox takes, if it comes before the first thread.
+    // SAFETY: no preconditions.
+    unsafe { libc::mallopt(libc::M_ARENA_MAX, 4) };
+    match run() {
         Ok(code) => code,
         Err(e) => {
             eprintln!("phox: {e:?}");
@@ -125,7 +133,8 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn real_main() -> Result<ExitCode> {
+#[tokio::main]
+async fn run() -> Result<ExitCode> {
     match Cli::parse().command {
         Command::Run { mut grants, script } => {
             let script = script.canonicalize().with_context(|| format!("cannot open {}", script.display()))?;
@@ -133,7 +142,7 @@ async fn real_main() -> Result<ExitCode> {
             let ini = ini(&grants, "display_errors=1\nlog_errors=0\nopcache.enable=0\nimplicit_flush=1");
             let parts = cli_parts();
             let cache = parts.with_file_name("cache");
-            let sandbox = Sandbox::new(&parts, grants.clone(), ini, &[], Mode::Clone, Some(&cache)).await?;
+            let (sandbox, _) = Sandbox::new(&parts, grants.clone(), ini, vec![], Mode::Clone, Some(&cache)).await?;
             let request = web::request("GET", "/", "", &script, "/".as_ref()); // PHP_SELF is the full path
             let result = sandbox.instance().await?.handle(&request, grants.timeout()).await;
             sandbox.close().await;
@@ -149,8 +158,11 @@ async fn real_main() -> Result<ExitCode> {
                 Err(e) => Err(e),
             }
         }
-        Command::Serve { site, listen } => {
+        Command::Serve { site, listen, refresh_after } => {
             let site = Arc::new(site.open().await?);
+            if refresh_after > 0 {
+                tokio::spawn(site.sandbox.clone().refresh(Duration::from_secs(refresh_after)));
+            }
             web::serve(site, listen).await?;
             Ok(ExitCode::SUCCESS)
         }

@@ -30,6 +30,8 @@ cargo test --release                                              # attacks the 
 | `--db-connections N` | the most connections to each database, 16 by default |
 | `--memory MIB`, `--timeout SECONDS` | hard limits that PHP cannot raise |
 
+`serve` has `--refresh-after SECONDS` too, see [Changed files](#changed-files).
+
 Grants add up. `--box DIR` uses the parts of another box, see [The parts](#the-parts).
 
 ## How it works
@@ -46,6 +48,7 @@ can stay in the snapshot. Only warm up with pages that anyone may see.
 
 - `src/policy.rs`: the grants. A name is only sent to a DNS server if it was granted.
 - `src/parts.rs`: joins the parts of the box.
+- `src/changes.rs`: notices changed PHP files, and decides when to take a new snapshot.
 - `src/sandbox.rs`: the engine, the snapshot, the clones and the limits.
 - `src/database.rs`: the database grants and the connections that outlive a request.
   `src/mysql.rs`: the client side of MySQL's protocol. Neither has any `unsafe`.
@@ -54,6 +57,27 @@ can stay in the snapshot. Only warm up with pages that anyone may see.
 - `php/patches/`: the changes to PHP itself. `php/compat/`: Unix calls that WASI lacks.
 - `vendor/wasmtime-wizer/`: Wizer 52.0.1, which takes the snapshot, with one line changed. It
   cannot snapshot a box made of parts otherwise ([#15831][15831]).
+
+## Changed files
+
+PHP files may change while phox runs: you deploy, or a plugin writes its settings as PHP. The
+next request already runs the new version. Before each request, phox compares the PHP files in
+the snapshot with those on disk, and PHP compiles the changed ones again. PHP could check them
+itself, but each look out of the box takes 42 µs, and from the outside it takes 1.4 µs. The
+Symfony page below uses 219 files, and has the same speed with and without the check.
+
+As every request starts from the snapshot, every request compiles the changed files. So phox
+takes a new snapshot in the background, with the same warm-up:
+
+- once the files have stayed the same for 60 seconds (`--refresh-after`, 0 turns it off),
+- or after ten times as long, if they never stop changing,
+- but it spends no more than 1% of the time on it.
+
+Requests use the old snapshot until the new one is there. If the warm-up fails, say after a
+broken deploy, the old one stays, and phox tries again later. A new snapshot takes 3 seconds for
+the Symfony page, and up to 10 when all CPUs are busy. It only gets CPU time that requests
+leave, but they still feel it: with 2 connections a request took 14 ms instead of 8, and with
+16 it took 21 instead of 17. None failed.
 
 ## The parts
 
@@ -158,7 +182,6 @@ What the parts cost, against the same PHP in one file without curl:
 | the Symfony page, ms | 4.6 | 4.8 |
 | function calls, ms | 131 | 154 |
 | floating point loop, ms | 231 | 280 |
-| memory of `phox serve`, MiB, idle / 16 busy connections | 280 / 1090 | 370 / 1250 |
 
 A MySQL on the same machine, µs:
 
@@ -172,7 +195,9 @@ A MySQL on the same machine, µs:
 A page that connects and reads one row takes 0.98 ms in phox, and one without a database 0.65.
 With 16 at a time that is 2814 and 3209 requests/s. Cleaning happens after the response.
 
-`phox run` on a hello world takes 23 ms, `php` takes 12 ms.
+`phox run` on a hello world takes 23 ms, `php` takes 12 ms. `phox serve` takes 240 MiB when idle,
+and 820 MiB with 16 busy connections. After 20 new snapshots under load it had grown from 300
+to 445 MiB, most of it after the first few.
 
 ## What is missing
 
@@ -195,12 +220,17 @@ With 16 at a time that is 2814 and 3209 requests/s. Cleaning happens after the r
 - **A timeout is a hard stop.** Shutdown functions and destructors do not run.
 - **A granted name can point anywhere**, also at `127.0.0.1` or a cloud's metadata address.
   Only grant names whose DNS you trust.
+- **Code that PHP can write gets into the snapshot**, if a warm-up page includes it. Whoever can
+  change such a file controls the app's requests anyway, and every snapshot starts from a new
+  PHP. But restart phox after you clean up a hacked site.
 - **No quota** on what is written to `/tmp` or to a granted directory.
 - `size_t` has 32 bits here. PHP is not tested much that way, and a bug could corrupt a
   request's own memory. It stays inside the box.
 - An app's own holes are still there. SQL injection works as well as ever on a database that
   the app may use.
 - You trust Wasmtime and its compiler instead of PHP. It is much smaller, but it has had bugs.
+
+[BACKLOG.md](BACKLOG.md) has ideas for what comes next.
 
 [15395]: https://github.com/bytecodealliance/wasmtime/issues/15395
 [15831]: https://github.com/bytecodealliance/wasmtime/issues/15831

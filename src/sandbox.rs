@@ -4,11 +4,11 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
-use wasmtime::component::{Component, HasSelf, InstancePre, Linker, ResourceTable};
+use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
 use wasmtime::{
     Config, Enabled, Engine, InstanceAllocationStrategy, Module, PoolingAllocationConfig, Ref, Result, Store,
     StoreLimits, StoreLimitsBuilder, UpdateDeadline, bail, error::Context,
@@ -18,6 +18,7 @@ use wasmtime_wasi::sockets::WasiSocketsCtxView;
 use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wizer::Wizer;
 
+use crate::changes::{Patience, Scripts};
 use crate::database::Databases;
 use crate::parts;
 use crate::policy::{Dns, Grants, HasDns, NetPolicy};
@@ -95,20 +96,30 @@ pub enum Mode {
     Clone,
     /// Start PHP from nothing for each request, as CGI does.
     Cold,
-    /// One instance for all requests, as PHP-FPM's workers are.
+    /// One instance for all requests, as PHP-FPM's workers are. Does not notice changed files.
     Reuse,
 }
 
 pub struct Sandbox {
     engine: Engine,
-    pre: PhpPre<State>,
-    snapshotted: bool,
+    linker: Linker<State>,
+    /// The parts of the box, joined.
+    bytes: Vec<u8>,
+    warmup: Vec<Request>,
+    mode: Mode,
     /// Run by a person in a terminal, who wants to see what PHP writes to php://stderr.
     interactive: bool,
     grants: Grants,
     ini: String,
     databases: Arc<Databases>,
-    pub built: BuildTimes,
+    /// Requests start from this. None only until `new` is done.
+    current: RwLock<Option<Arc<Start>>>,
+}
+
+/// What requests start from.
+struct Start {
+    pre: PhpPre<State>,
+    scripts: Scripts,
 }
 
 #[derive(Default)]
@@ -120,6 +131,8 @@ pub struct BuildTimes {
 pub struct Instance {
     store: Store<State>,
     php: Php,
+    /// The files that are not what the snapshot has.
+    changed: Vec<String>,
     _tmp: Option<TempDir>,
 }
 
@@ -197,6 +210,8 @@ fn new_engine(grants: &Grants, pagemap_scan: Enabled) -> Result<Engine> {
         .table_elements(100_000)
         // Up to this much is copied back instead of dropped and faulted in again.
         .pagemap_scan(pagemap_scan)
+        // After a new snapshot, take over the room of the last one first.
+        .max_unused_warm_slots(0)
         .linear_memory_keep_resident(4 << 20)
         .table_keep_resident(1 << 20);
 
@@ -274,61 +289,35 @@ impl Sandbox {
         parts: &Path,
         grants: Grants,
         ini: String,
-        warmup: &[Request],
+        warmup: Vec<Request>,
         mode: Mode,
         cache: Option<&Path>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, BuildTimes)> {
         let databases = Arc::new(Databases::new(&grants)?);
         let engine = engine(&grants, cache.is_none())?;
         let linker = linker(&engine)?;
         let parts = parts::read(parts)?;
-        let mut built = BuildTimes::default();
+        let interactive = cache.is_some();
+        let current = RwLock::new(None);
+        let mut sandbox =
+            Self { engine, linker, bytes: vec![], warmup, mode, interactive, grants, ini, databases, current };
 
         let cached = cache.map(|dir| {
             let mut h = std::hash::DefaultHasher::new();
-            (&parts, &ini, mode as u8).hash(&mut h);
-            engine.precompile_compatibility_hash().hash(&mut h);
+            (&parts, &sandbox.ini, mode as u8).hash(&mut h);
+            sandbox.engine.precompile_compatibility_hash().hash(&mut h);
             dir.join(format!("{:016x}.cwasm", h.finish()))
         });
         if let Some(file) = cached.as_deref().filter(|f| f.is_file()) {
             // SAFETY: this is machine code that phox wrote. Whoever can write to the cache
             // directory can run code as us, so it has to be as private as phox itself.
-            let component = unsafe { Component::deserialize_file(&engine, file)? };
-            let pre = PhpPre::new(linker.instantiate_pre(&component)?)?;
-            return Ok(Self { pre, engine, snapshotted: mode == Mode::Clone, interactive: cache.is_some(), grants, ini, databases, built });
+            let component = unsafe { Component::deserialize_file(&sandbox.engine, file)? };
+            sandbox.start_from(&component, Scripts::default())?;
+            return Ok((sandbox, BuildTimes::default()));
         }
 
-        let bytes = parts::join(&parts)?;
-        let start = Instant::now();
-        let bytes = if mode == Mode::Clone {
-            let mut store = store(&engine, &grants, &ini, &databases, false, false, None)?;
-            let snapshot = Wizer::new()
-                .init_func("seal")
-                .keep_init_func(true) // the component still refers to it
-                .run_component(&mut store, &bytes, async |store, component| {
-                    let instance = linker.instantiate_async(&mut *store, component).await?;
-                    let php = Php::new(&mut *store, &instance)?;
-                    php.call_init(&mut *store).await?;
-                    for request in warmup {
-                        let r = php.call_handle(&mut *store, request).await?;
-                        if r.status >= 500 {
-                            bail!("warm-up request {} failed with status {}", request.uri, r.status);
-                        }
-                    }
-                    Ok(instance)
-                })
-                .await
-                .context("cannot take the snapshot")?
-                .0;
-            built.snapshot = start.elapsed();
-            snapshot
-        } else {
-            bytes
-        };
-
-        let start = Instant::now();
-        let component = Component::new(&engine, &bytes)?;
-        built.compile = start.elapsed();
+        sandbox.bytes = parts::join(&parts)?;
+        let (component, scripts, times) = sandbox.build().await?;
         if let Some(file) = cached {
             // Rename into place, as another phox may be doing the same.
             let temp = file.with_extension(std::process::id().to_string());
@@ -336,103 +325,220 @@ impl Sandbox {
             std::fs::write(&temp, component.serialize()?)?;
             std::fs::rename(temp, file)?;
         }
-        // The compiler used hundreds of MiB, and malloc keeps them unless told otherwise.
-        // SAFETY: no preconditions.
-        unsafe { libc::malloc_trim(0) };
-        let pre: InstancePre<State> = linker.instantiate_pre(&component)?;
-        Ok(Self { pre: PhpPre::new(pre)?, engine, snapshotted: mode == Mode::Clone, interactive: cache.is_some(), grants, ini, databases, built })
+        sandbox.start_from(&component, scripts)?;
+        give_memory_back();
+        Ok((sandbox, times))
+    }
+
+    async fn build(&self) -> Result<(Component, Scripts, BuildTimes)> {
+        let mut times = BuildTimes::default();
+        let mut scripts = Scripts::default();
+        let start = Instant::now();
+        let snapshot = if self.mode == Mode::Clone {
+            let mut store = self.store(false, None)?;
+            Wizer::new()
+                .init_func("seal")
+                .keep_init_func(true) // the component still refers to it
+                .run_component(&mut store, &self.bytes, async |store, component| {
+                    let instance = self.linker.instantiate_async(&mut *store, component).await?;
+                    let php = Php::new(&mut *store, &instance)?;
+                    php.call_init(&mut *store).await?;
+                    scripts = self.warm_up(&php, store).await?;
+                    Ok(instance)
+                })
+                .await
+                .context("cannot take the snapshot")?
+                .0
+        } else {
+            self.bytes.clone()
+        };
+        times.snapshot = start.elapsed();
+
+        let start = Instant::now();
+        let component = Component::new(&self.engine, &snapshot)?;
+        times.compile = start.elapsed();
+        Ok((component, scripts, times))
+    }
+
+    /// Returns the PHP files that are compiled now.
+    async fn warm_up(&self, php: &Php, store: &mut Store<State>) -> Result<Scripts> {
+        let (dirs, timeout) = (self.grants.dirs()?, self.warmup_timeout());
+        let mut scripts = Scripts::default();
+        // Some apps write PHP files the first time. Go round again until all files are older
+        // than what PHP compiled, but not forever.
+        for _ in 0..3 {
+            let start = SystemTime::now();
+            let mut again = scripts.without_stamp();
+            for request in &self.warmup {
+                let r = handle(php, store, request, &std::mem::take(&mut again), timeout).await?;
+                if r.status >= 500 {
+                    bail!("warm-up request {} failed with status {}", request.uri, r.status);
+                }
+            }
+            scripts.note(php.call_scripts(&mut *store).await?, start, &dirs);
+            if scripts.without_stamp().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(scripts)
+    }
+
+    fn warmup_timeout(&self) -> Duration {
+        self.grants.timeout().max(Duration::from_secs(60))
+    }
+
+    fn start_from(&self, component: &Component, scripts: Scripts) -> Result<()> {
+        let pre = PhpPre::new(self.linker.instantiate_pre(component)?)?;
+        *self.current.write().unwrap() = Some(Arc::new(Start { pre, scripts }));
+        Ok(())
+    }
+
+    fn current(&self) -> Arc<Start> {
+        self.current.read().unwrap().clone().unwrap()
     }
 
     pub async fn instance(&self) -> Result<Instance> {
         let tmp = if self.grants.allow_tmp { Some(TempDir::new()?) } else { None };
-        let mut store = store(&self.engine, &self.grants, &self.ini, &self.databases, true, self.interactive, tmp.as_ref())?;
-        let php = self.pre.instantiate_async(&mut store).await?;
-        if !self.snapshotted {
+        let start = self.current();
+        let mut store = self.store(true, tmp.as_ref())?;
+        let php = start.pre.instantiate_async(&mut store).await?;
+        if self.mode != Mode::Clone {
             php.call_init(&mut store).await?;
         }
-        Ok(Instance { store, php, _tmp: tmp })
+        Ok(Instance { store, php, changed: start.scripts.changed(), _tmp: tmp })
+    }
+
+    /// Take a new snapshot whenever files have changed and then stayed the same for `quiet`.
+    /// Requests go on with the old one until the new one is there.
+    pub async fn refresh(self: Arc<Self>, quiet: Duration) {
+        let mut patience = Patience::new(quiet, Instant::now());
+        loop {
+            tokio::time::sleep((quiet / 4).min(Duration::from_secs(1))).await;
+            if !patience.is_over(self.current().scripts.changes(), Instant::now()) {
+                continue;
+            }
+            let start = Instant::now();
+            let result = self.clone().rebuild().await;
+            give_memory_back();
+            match result {
+                Ok(()) => eprintln!("phox: files changed, took a new snapshot in {:.2?}", start.elapsed()),
+                Err(e) => eprintln!("phox: files changed, but the old snapshot stays: {e:?}"),
+            }
+            patience.renew(Instant::now(), start.elapsed());
+        }
+    }
+
+    /// On threads of its own, which only get what the requests leave of the CPU.
+    async fn rebuild(self: Arc<Self>) -> Result<()> {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .start_handler(|_| be_nice())
+            .panic_handler(|_| {}) // it has been printed, and `done` is dropped
+            .build()?;
+        let (done, result) = tokio::sync::oneshot::channel();
+        let runtime = tokio::runtime::Handle::current();
+        pool.spawn(move || {
+            let built = runtime.block_on(self.build());
+            let _ = done.send(built.and_then(|(component, scripts, _)| self.start_from(&component, scripts)));
+        });
+        result.await?
     }
 
     /// Wait until the databases are rid of all requests.
     pub async fn close(&self) {
         self.databases.close().await;
     }
+
+    fn store(&self, live: bool, tmp: Option<&TempDir>) -> Result<Store<State>> {
+        let net = Arc::new(NetPolicy::new(if live { &self.grants.allow_net } else { &[] }));
+        let mut wasi = WasiCtxBuilder::new();
+        for (dir, write) in self.grants.dirs()? {
+            let perms = if write { FsPerms::ReadWrite } else { FsPerms::ReadOnly };
+            wasi.preopened_dir(&dir, dir.to_string_lossy(), perms)?;
+        }
+        if let Some(tmp) = tmp {
+            wasi.preopened_dir(&tmp.0, "/tmp", FsPerms::ReadWrite)?;
+        }
+        // Secrets and the network are for real requests. They have no place in a snapshot.
+        if live {
+            for name in &self.grants.allow_env {
+                if let Ok(value) = std::env::var(name) {
+                    wasi.env(name, value);
+                }
+            }
+        }
+        if self.interactive && live {
+            wasi.inherit_stderr();
+        }
+        let check = net.clone();
+        wasi.allow_tcp(true).allow_udp(false).allow_ip_name_lookup(true).socket_addr_check(move |addr, use_| {
+            let ok = check.allows(addr, use_);
+            Box::pin(async move { ok })
+        });
+
+        let mut store = Store::new(
+            &self.engine,
+            State {
+                wasi: wasi.build(),
+                table: ResourceTable::new(),
+                databases: self.databases.clone(),
+                connections: 0,
+                limits: StoreLimitsBuilder::new().memory_size(self.grants.memory << 20).build(),
+                net,
+                lookups: HashMap::new(),
+                ini: self.ini.clone(),
+                deadline: Instant::now() + self.warmup_timeout(),
+                php_deadline: None,
+            },
+        );
+        store.limiter(|s| &mut s.limits);
+        store.set_epoch_deadline(1);
+        store.epoch_deadline_callback(|ctx| {
+            let s = ctx.data();
+            let now = Instant::now();
+            if now >= s.deadline || s.php_deadline.is_some_and(|d| now >= d) {
+                return Err(wasmtime::Error::new(TimedOut));
+            }
+            Ok(UpdateDeadline::Yield(1))
+        });
+        Ok(store)
+    }
 }
 
 impl Instance {
     pub async fn handle(&mut self, request: &Request, timeout: Duration) -> Result<Response> {
-        self.store.data_mut().deadline = Instant::now() + timeout;
-        self.store.data_mut().php_deadline = None;
-        // The epoch callback ends busy PHP code. This ends a wait inside the host, such as
-        // for a database that does not answer.
-        match tokio::time::timeout(timeout, self.php.call_handle(&mut self.store, request)).await {
-            Ok(result) => result,
-            Err(_) => Err(wasmtime::Error::new(TimedOut)),
-        }
+        let changed = std::mem::take(&mut self.changed);
+        handle(&self.php, &mut self.store, request, &changed, timeout).await
     }
 }
 
-fn store(
-    engine: &Engine,
-    grants: &Grants,
-    ini: &str,
-    databases: &Arc<Databases>,
-    live: bool,
-    interactive: bool,
-    tmp: Option<&TempDir>,
-) -> Result<Store<State>> {
-    let net = Arc::new(NetPolicy::new(if live { &grants.allow_net } else { &[] }));
-    let mut wasi = WasiCtxBuilder::new();
-    for (dir, write) in grants.dirs()? {
-        let perms = if write { FsPerms::ReadWrite } else { FsPerms::ReadOnly };
-        wasi.preopened_dir(&dir, dir.to_string_lossy(), perms)?;
+async fn handle(
+    php: &Php,
+    store: &mut Store<State>,
+    request: &Request,
+    changed: &[String],
+    timeout: Duration,
+) -> Result<Response> {
+    store.data_mut().deadline = Instant::now() + timeout;
+    store.data_mut().php_deadline = None;
+    // The epoch callback ends busy PHP code. This ends a wait inside the host, such as
+    // for a database that does not answer.
+    match tokio::time::timeout(timeout, php.call_handle(store, request, changed)).await {
+        Ok(result) => result,
+        Err(_) => Err(wasmtime::Error::new(TimedOut)),
     }
-    if let Some(tmp) = tmp {
-        wasi.preopened_dir(&tmp.0, "/tmp", FsPerms::ReadWrite)?;
-    }
-    // Secrets and the network are for real requests. They have no place in a snapshot.
-    if live {
-        for name in &grants.allow_env {
-            if let Ok(value) = std::env::var(name) {
-                wasi.env(name, value);
-            }
-        }
-    }
-    if interactive {
-        wasi.inherit_stderr();
-    }
-    let check = net.clone();
-    wasi.allow_tcp(true).allow_udp(false).allow_ip_name_lookup(true).socket_addr_check(move |addr, use_| {
-        let ok = check.allows(addr, use_);
-        Box::pin(async move { ok })
-    });
+}
 
-    let mut store = Store::new(
-        engine,
-        State {
-            wasi: wasi.build(),
-            table: ResourceTable::new(),
-            databases: databases.clone(),
-            connections: 0,
-            limits: StoreLimitsBuilder::new().memory_size(grants.memory << 20).build(),
-            net,
-            lookups: HashMap::new(),
-            ini: ini.to_owned(),
-            deadline: Instant::now() + grants.timeout().max(Duration::from_secs(60)),
-            php_deadline: None,
-        },
-    );
-    store.limiter(|s| &mut s.limits);
-    store.set_epoch_deadline(1);
-    store.epoch_deadline_callback(|ctx| {
-        let s = ctx.data();
-        let now = Instant::now();
-        if now >= s.deadline || s.php_deadline.is_some_and(|d| now >= d) {
-            return Err(wasmtime::Error::new(TimedOut));
-        }
-        Ok(UpdateDeadline::Yield(1))
-    });
-    Ok(store)
+/// The compiler uses hundreds of MiB, and malloc keeps them unless told otherwise.
+fn give_memory_back() {
+    // SAFETY: no preconditions.
+    unsafe { libc::malloc_trim(0) };
+}
+
+/// Let all other threads go first, from now on.
+fn be_nice() {
+    // SAFETY: no preconditions. On Linux, 0 is the calling thread alone.
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
 }
 
 #[cfg(test)]

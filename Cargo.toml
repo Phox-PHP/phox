@@ -16,6 +16,7 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 libc = "0.2"
+rayon = "1"
 clap = { version = "4", features = ["derive"] }
 rsa = "0.10"
 sha1 = "0.11"

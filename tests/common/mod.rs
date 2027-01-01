@@ -6,6 +6,7 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub struct Dir(pub PathBuf);
 impl Dir {
@@ -37,13 +38,14 @@ pub fn out(dir: &Dir, args: &[&str], php: &str) -> String {
 }
 
 /// A site of one PHP file, warmed up with its front page.
-pub struct Server(Child, String);
+pub struct Server(Child, String, Arc<Mutex<String>>);
 impl Server {
     pub fn new(dir: &Dir, args: &[&str], php: &str) -> Self {
         std::fs::write(dir.path("app/public/index.php"), format!("<?php {php}")).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_phox"))
             .args(["serve", "--listen", "127.0.0.1:0", "--warmup", "/", "--warmup", "/", "--app", &dir.path("app")])
             .args(args)
+            .env("TOKEN", "t0k3n")
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
@@ -55,8 +57,10 @@ impl Server {
                 break addr.to_owned();
             }
         };
-        std::thread::spawn(move || lines.for_each(drop));
-        Self(child, addr)
+        let log = Arc::new(Mutex::new(String::new()));
+        let writer = log.clone();
+        std::thread::spawn(move || lines.for_each(|line| *writer.lock().unwrap() += &(line.unwrap() + "\n")));
+        Self(child, addr, log)
     }
     pub fn get(&self, path: &str) -> String {
         let mut s = TcpStream::connect(&self.1).unwrap();
@@ -64,6 +68,10 @@ impl Server {
         let mut r = String::new();
         s.read_to_string(&mut r).unwrap();
         r
+    }
+    /// What phox has logged since it started.
+    pub fn log(&self) -> String {
+        self.2.lock().unwrap().clone()
     }
     pub fn body(&self, path: &str) -> String {
         self.get(path).split_once("\r\n\r\n").unwrap().1.to_owned()

@@ -1306,6 +1306,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "rand",
+ "rayon",
  "rsa",
  "sha1",
  "sha2 0.11.3",

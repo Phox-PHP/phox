@@ -105,8 +105,10 @@ world php {
 
   /// Start the engine (PHP's module startup). Call once.
   export init: func();
-  /// Run one request from start to end.
-  export handle: func(req: request) -> response;
+  /// Run one request from start to end. The files in `changed` are compiled again if needed.
+  export handle: func(req: request, changed: list<string>) -> response;
+  /// The PHP files that are compiled and kept, as full paths.
+  export scripts: func() -> list<string>;
   /// Drop every host handle that libc caches, so memory can be snapshotted.
   export seal: func();
 }
