@@ -19,10 +19,17 @@ jobs:
           persist-credentials: false
       - uses: fsfe/reuse-action@676e2d560c9a403aa252096d99fcab3e1132b0f5 # v6.0.0
 
-  # Only what needs no PHP. The tests in tests/ need a box from Phox-PHP/components.
   phox:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: s3cret
+          MYSQL_DATABASE: test
+        ports: ["127.0.0.1:3306:3306"]
+        options: --health-cmd "mysqladmin ping -h127.0.0.1 -ps3cret" --health-interval 5s --health-retries 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,6 +42,8 @@ jobs:
             target
             .build/rules
       - run: rustup target add wasm32-unknown-unknown
-      - run: cargo build --release --locked --all-targets
       - run: rules/build.sh
-      - run: cargo test --release --locked --bins
+      - run: cargo build --release --locked --all-targets
+      - run: ./test.sh
+        env:
+          PHOX_TEST_DB: mysql://root:s3cret@127.0.0.1:3306/test
