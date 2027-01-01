@@ -26,7 +26,7 @@ use sandbox::{Mode, Request, Sandbox, TimedOut};
 #[derive(Parser)]
 struct Cli {
     /// The directory with the parts of the box: PHP, curl and the C library.
-    #[arg(long = "box", value_name = "DIR", global = true, default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/.build/box"))]
+    #[arg(long = "box", env = "PHOX_BOX", value_name = "DIR", global = true, default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/.build/box"))]
     parts: PathBuf,
     #[command(subcommand)]
     command: Command,
@@ -159,7 +159,11 @@ async fn run() -> Result<ExitCode> {
                     eprintln!("phox: {TimedOut}");
                     Ok(ExitCode::from(124))
                 }
-                Err(e) => Err(e),
+                // Old versions of PHP end at once when they are out of memory, and say so themselves.
+                Err(e) => match e.downcast_ref::<wasmtime_wasi::I32Exit>() {
+                    Some(exit) => Ok(ExitCode::from(exit.0 as u8)),
+                    None => Err(e),
+                },
             }
         }
         Command::Serve { site, listen, refresh_after } => {

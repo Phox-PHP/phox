@@ -1,6 +1,0 @@
-/// What phox_sapi.c asks of the host besides wit/phox.wit.
-package phox:resume;
-
-world resume {
-  import wasi:sockets/instance-network@0.2.12;
-}

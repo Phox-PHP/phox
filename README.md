@@ -1,6 +1,6 @@
 # phox: Wasmtime experiment
 
-PHP is hard to make safe, so this makes its surroundings safe instead. PHP 8.5.14 is compiled
+PHP is hard to make safe, so this makes its surroundings safe instead. PHP 7.4 or 8.5 is compiled
 to WebAssembly and runs inside a Rust program that embeds [Wasmtime](https://wasmtime.dev).
 The script gets nothing by default. It can read a file, reach a host or see a variable only if
 you grant it, and there is no way to start a process at all.
@@ -10,8 +10,9 @@ This is an experiment to find out if the idea holds. It is not ready to protect 
 ## Try it
 
 ```sh
-# x86-64 Linux, a few minutes
-php/fetch.sh && php/curl.sh && php/configure.sh && php/build.sh && php/link.sh
+# x86-64 Linux, a few minutes. PHP and curl come from the repository next to this one.
+(cd ../components && toolchain/fetch.sh && curl/build.sh && php/build.sh 8.5)
+../components/box.sh 8.5 .build/box
 rules/build.sh                                                    # only for --rules
 cargo build --release
 
@@ -36,7 +37,8 @@ cargo test --release                                              # attacks the 
 
 `serve` has `--refresh-after SECONDS` too, see [Changed files](#changed-files).
 
-Grants add up. `--box DIR` uses the parts of another box, see [The parts](#the-parts).
+Grants add up. `--box DIR` or `PHOX_BOX=DIR` uses the parts of another box, say one with PHP 7.4,
+see [The parts](#the-parts).
 
 ## How it works
 
@@ -59,9 +61,8 @@ can stay in the snapshot. Only warm up with pages that anyone may see.
 - `src/sandbox.rs`: the engine, the snapshot, the clones and the limits.
 - `src/database.rs`: the database grants and the connections that outlive a request.
   `src/mysql.rs`: the client side of MySQL's protocol. Neither has any `unsafe`.
-- `php/pdo_mysql.c`: the PDO driver, which only passes queries and rows on.
-- `php/phox_sapi.c`: how PHP and the host talk. `wit/phox.wit` is the interface.
-- `php/patches/`: the changes to PHP itself. `php/compat/`: Unix calls that WASI lacks.
+- `wit/phox.wit`: the interface to PHP. `wit/tls/tls.wit`: the one to curl. The other side of both,
+  and the changes to PHP itself, are in `../components`.
 - `vendor/wasmtime-wizer/`: Wizer 52.0.1, which takes the snapshot, with one line changed. It
   cannot snapshot a box made of parts otherwise ([#15831][15831]).
 
@@ -92,8 +93,8 @@ PHP, curl and the C library are files of their own in `.build/box`. phox joins t
 starts, which takes 50 ms, so each can be replaced without building the others again:
 
 ```sh
-# after changing CURL_VERSION and CURL_SHA256 in php/env.sh
-php/fetch.sh && php/curl.sh      # 20 seconds, and phox uses it from its next start
+# after importing another version of curl in ../components
+(cd ../components && curl/build.sh) && ../components/box.sh 8.5 .build/box   # 20 seconds
 ```
 
 - The same PHP file passed the same tests with curl 8.20.0 and 8.24.0. PHP 8.4 and 8.5 accept
@@ -109,7 +110,7 @@ It is the real libcurl with PHP's own extension, so options behave as documented
 further than `--allow-net` and `--allow-read` let it, whatever the protocol.
 
 **phox does the TLS**, with [rustls](https://github.com/rustls/rustls). curl sends plain text, and
-phox encrypts it on its way out of the box (`php/curl/phox.c`). So:
+phox encrypts it on its way out of the box (`curl/glue/phox.c` in `../components`). So:
 
 - phox checks certificates. `CURLOPT_SSL_VERIFYPEER => false` is an error and not a hole, unless
   the operator agrees with `--allow-insecure-tls`.

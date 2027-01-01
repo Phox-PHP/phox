@@ -287,6 +287,19 @@ fn linker(engine: &Engine) -> Result<Linker<State>> {
     Ok(linker)
 }
 
+/// Every change of the settings leaves a file of 40 MB in the cache. Keep those that were used last.
+fn tidy(cache: &Path) -> std::io::Result<()> {
+    let mut files: Vec<_> = cache
+        .read_dir()?
+        .flatten()
+        .filter(|f| f.path().extension().is_some_and(|e| e == "cwasm"))
+        .filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f.path())))
+        .collect();
+    files.sort();
+    files.iter().rev().skip(16).for_each(|(_, file)| _ = std::fs::remove_file(file));
+    Ok(())
+}
+
 impl Sandbox {
     /// Join the parts of the box, start PHP, let it serve `warmup`, and freeze it there.
     ///
@@ -306,7 +319,7 @@ impl Sandbox {
         let linker = linker(&engine)?;
         let parts = parts::read(box_dir)?;
         let rules = match &grants.rules {
-            Some(file) => Some(Arc::new(Rules::load(&box_dir.join("rules.wasm"), file, cache).await?)),
+            Some(file) => Some(Arc::new(Rules::load(file, cache).await?)),
             None => None,
         };
         let interactive = cache.is_some();
@@ -321,11 +334,17 @@ impl Sandbox {
             dir.join(format!("{:016x}.cwasm", h.finish()))
         });
         if let Some(file) = cached.as_deref().filter(|f| f.is_file()) {
+            let _ = std::fs::File::open(file).and_then(|f| f.set_modified(SystemTime::now())); // for tidy()
             // SAFETY: this is machine code that phox wrote. Whoever can write to the cache
             // directory can run code as us, so it has to be as private as phox itself.
-            let component = unsafe { Component::deserialize_file(&sandbox.engine, file)? };
-            sandbox.start_from(&component, Scripts::default())?;
-            return Ok((sandbox, BuildTimes::default()));
+            match unsafe { Component::deserialize_file(&sandbox.engine, file) } {
+                Ok(component) => {
+                    sandbox.start_from(&component, Scripts::default())?;
+                    return Ok((sandbox, BuildTimes::default()));
+                }
+                Err(e) if file.is_file() => return Err(e),
+                Err(_) => {} // another phox has tidied up just now
+            }
         }
 
         sandbox.bytes = parts::join(&parts)?;
@@ -335,7 +354,8 @@ impl Sandbox {
             let temp = file.with_extension(std::process::id().to_string());
             std::fs::create_dir_all(file.parent().unwrap())?;
             std::fs::write(&temp, component.serialize()?)?;
-            std::fs::rename(temp, file)?;
+            std::fs::rename(temp, &file)?;
+            tidy(file.parent().unwrap())?;
         }
         sandbox.start_from(&component, scripts)?;
         give_memory_back();

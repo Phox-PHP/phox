@@ -94,7 +94,9 @@ fn runaway_scripts_end() {
         assert_eq!(run(&d, &[arg], php).status.code(), Some(124), "{php}");
         assert!(start.elapsed() < Duration::from_secs(10), "{php}");
     }
-    assert_eq!(run(&d, &[], "$a = []; while (true) $a[] = str_repeat('x', 1 << 20);").status.code(), Some(255));
+    // Security fixes for old versions make them end at once.
+    let old = out(&d, &[], "echo PHP_VERSION_ID;").parse::<u32>().unwrap() < 80200;
+    assert_eq!(run(&d, &[], "$a = []; while (true) $a[] = str_repeat('x', 1 << 20);").status.code(), Some(if old { 1 } else { 255 }));
     let o = run(&d, &["--memory=200"], "ini_set('memory_limit', -1); $a = []; while (true) $a[] = str_repeat('x', 1 << 20);");
     assert!(!o.status.success());
 }
@@ -104,8 +106,10 @@ fn php_still_works() {
     let d = Dir::new();
     let r = out(&d, &[], "try { throw new Exception('e'); } catch (Exception $e) { echo $e->getMessage(); }
         echo PHP_INT_MAX, ' ', mb_strtoupper('ώ'), preg_replace('/b+/', 'x', 'abbc'), json_encode(1.5), ' ';
+        if (PHP_VERSION_ID < 80100) die('no fibers');
         try { (new Fiber(fn() => 1))->start(); } catch (Error $e) { echo $e->getMessage(); }");
-    assert_eq!(r, "e9223372036854775807 Ώaxc1.5 Fibers are not supported by this phox build");
+    let fibers = r.strip_prefix("e9223372036854775807 Ώaxc1.5 ").unwrap_or_else(|| panic!("{r}"));
+    assert!(["no fibers", "Fibers are not supported by this phox build"].contains(&fibers));
     let o = run(&d, &[], "register_shutdown_function(fn() => print('bye')); nope();");
     assert!(String::from_utf8_lossy(&o.stdout).ends_with("bye") && o.status.code() == Some(255));
 }
@@ -117,7 +121,8 @@ fn requests_share_nothing() {
         class C { static $n = 0; }
         switch ($_SERVER['PATH_INFO'] ?? strtok($_SERVER['REQUEST_URI'], '?')) {
             case '/n': echo ++C::$n, ini_get('precision'), count(scandir('/tmp')), var_export(getenv('HTTP_PROXY'), true); ini_set('precision', 3); touch('/tmp/x'); putenv('HTTP_PROXY=x'); break;
-            case '/r': echo json_encode([random_int(0, PHP_INT_MAX), mt_rand(), mt_rand(), uniqid('', true), session_create_id(), bin2hex((new Random\Randomizer)->getBytes(8))]); break;
+            case '/r': echo json_encode([random_int(0, PHP_INT_MAX), mt_rand(), mt_rand(), lcg_value(), uniqid('', true), session_create_id(),
+                bin2hex(PHP_VERSION_ID < 80200 ? random_bytes(8) : (new Random\Randomizer)->getBytes(8))]); break;
             case '/hits': echo opcache_get_status()['opcache_statistics']['hits']; break;
             case '/stack': $a = []; for ($i = 0; $i < 200000; $i++) $a = [$a]; serialize($a);
             case '/loop': while (true);
@@ -128,7 +133,7 @@ fn requests_share_nothing() {
     let random: Vec<Vec<String>> = (0..20)
         .map(|_| s.body("/r").trim_matches(['[', ']']).split(',').map(str::to_owned).collect())
         .collect();
-    for column in 0..6 {
+    for column in 0..7 {
         let unique: std::collections::HashSet<_> = random.iter().map(|r| &r[column]).collect();
         assert_eq!(unique.len(), random.len(), "column {column} repeats: {random:?}");
     }

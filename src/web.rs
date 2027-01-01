@@ -201,7 +201,10 @@ async fn answer(site: &Site, peer: SocketAddr, req: hyper::Request<Incoming>) ->
             plain(504, "Time limit reached")
         }
         Err(e) => {
-            eprintln!("phox: {uri}: {e:?}");
+            match e.downcast_ref::<wasmtime_wasi::I32Exit>() {
+                Some(_) => eprintln!("phox: {uri}: PHP gave up"), // it has said why
+                None => eprintln!("phox: {uri}: {e:?}"),
+            }
             plain(500, "PHP crashed")
         }
     }

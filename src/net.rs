@@ -211,7 +211,7 @@ fn socket_addr(a: &Address) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, a.port))
 }
 
-/// php/curl/tls.wit
+/// wit/tls/tls.wit
 impl api::Host for Net<'_> {
     fn start(&mut self, c: api::Connection, options: Options) -> Result<(), Failure> {
         let other = |message: String| Failure { problem: Problem::Other, message };

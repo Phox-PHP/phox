@@ -31,9 +31,9 @@ pub struct Rules {
 impl Rules {
     /// `engine` is the file that rules/build.sh makes. For the directory `cache`, the same goes
     /// as in `Sandbox::new`.
-    pub async fn load(engine: &Path, rules: &Path, cache: Option<&Path>) -> Result<Self> {
-        let wasm = std::fs::read(engine)
-            .with_context(|| format!("cannot open {}, which rules/build.sh makes", engine.display()))?;
+    pub async fn load(rules: &Path, cache: Option<&Path>) -> Result<Self> {
+        const ENGINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/.build/rules.wasm");
+        let wasm = std::fs::read(ENGINE).with_context(|| format!("cannot open {ENGINE}, which rules/build.sh makes"))?;
         let rules_text = std::fs::read(rules).with_context(|| format!("cannot open {}", rules.display()))?;
 
         let mut config = Config::new();

@@ -1,4 +1,4 @@
-//! TLS for curl, which asks for it through php/curl/tls.wit. The keys, and the decision whether
+//! TLS for curl, which asks for it through wit/tls/tls.wit. The keys, and the decision whether
 //! a certificate is good, stay out here.
 #![forbid(unsafe_code)]
 
@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use crate::policy::HostPattern;
 
 mod bindings {
-    wasmtime::component::bindgen!({ path: "php/curl/tls.wit", world: "tls" });
+    wasmtime::component::bindgen!({ path: "wit/tls/tls.wit", world: "tls" });
 }
 pub use bindings::phox::tls::client as api;
 use api::{Failure, Options, Problem, Version};

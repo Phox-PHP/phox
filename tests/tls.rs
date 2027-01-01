@@ -10,7 +10,7 @@ use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 
 mod common;
-use common::{Dir, Server, out};
+use common::{Dir, Server, defined, out};
 
 /// Someone who signs certificates.
 struct Authority(CertifiedIssuer<'static, KeyPair>);
@@ -197,9 +197,9 @@ fn bytes_arrive_as_they_were_sent() {
         curl_setopt($c[3], CURLOPT_INFILE, $f); // no size, so it comes in chunks
         do {{ curl_multi_exec($m, $running); curl_multi_select($m); }} while ($running);
         $r = array_map('curl_multi_getcontent', $c);
-        var_dump($r[0] === $body, $r[1] === substr($body, 0, 60000), str_ends_with($r[2], \"\\r\\n\\r\\n\" . $body),
-            str_contains($r[3], 'chunked') && str_ends_with($r[3], \"\\n\" . substr($body, 0, 90000)),
-            $r[4] === 'a', str_contains($r[5], 'GET / '));
+        var_dump($r[0] === $body, $r[1] === substr($body, 0, 60000), substr($r[2], -1 - strlen($body)) === \"\\n\" . $body,
+            strpos($r[3], 'chunked') && substr($r[3], -90001) === \"\\n\" . substr($body, 0, 90000),
+            $r[4] === 'a', strpos($r[5], 'GET / ') !== false);
         echo implode(' ', array_map('curl_error', $c));",
         s.port
     );
@@ -260,6 +260,9 @@ fn apps_can_bring_their_own_authorities() {
         "CURLOPT_CAINFO_BLOB => file_get_contents(__DIR__ . '/ca.pem')",
         "CURLOPT_CAPATH => __DIR__ . '/certs'",
     ] {
+        if good.contains("_BLOB") && !defined("CURLOPT_CAINFO_BLOB") {
+            continue;
+        }
         let reply = get(good);
         assert!(reply.contains("GET / HTTP/1.1"), "{good}: {reply}");
     }
@@ -319,6 +322,9 @@ fn curl_can_show_who_it_is() {
         "CURLOPT_SSLCERT => __DIR__ . '/cert.pem', CURLOPT_SSLKEY => __DIR__ . '/locked.pem', CURLOPT_KEYPASSWD => 'pw'",
         "CURLOPT_SSLCERT_BLOB => file_get_contents(__DIR__ . '/cert.pem'), CURLOPT_SSLKEY_BLOB => file_get_contents(__DIR__ . '/key.pem')",
     ] {
+        if good.contains("_BLOB") && !defined("CURLOPT_SSLCERT_BLOB") {
+            continue;
+        }
         let reply = get(good);
         assert!(reply.contains("client true"), "{good}: {reply}");
     }
@@ -342,7 +348,9 @@ fn other_options_for_tls() {
     let verbose = |options: &str| info(&format!("CURLOPT_VERBOSE => true, {options}"), "");
     assert!(verbose("CURLOPT_SSLVERSION => CURL_SSLVERSION_MAX_TLSv1_2").contains("using TLSv1.2 / "));
     assert!(verbose("CURLOPT_SSLVERSION => CURL_SSLVERSION_TLSv1_3").contains("using TLSv1.3 / "));
-    assert!(verbose("CURLOPT_SSL_EC_CURVES => 'P-384'").contains(" / secp384r1, "));
+    if defined("CURLOPT_SSL_EC_CURVES") {
+        assert!(verbose("CURLOPT_SSL_EC_CURVES => 'P-384'").contains(" / secp384r1, "));
+    }
     assert!(verbose("CURLOPT_TLS13_CIPHERS => 'TLS_CHACHA20_POLY1305_SHA256'").contains(" / TLS_CHACHA20_POLY1305_SHA256 / "));
     assert!(verbose("CURLOPT_SSL_CIPHER_LIST => 'ECDHE-ECDSA-AES128-GCM-SHA256', CURLOPT_SSLVERSION => CURL_SSLVERSION_MAX_TLSv1_2")
         .contains(" / TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 / "));

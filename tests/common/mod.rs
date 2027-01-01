@@ -44,6 +44,15 @@ pub fn out(dir: &Dir, args: &[&str], php: &str) -> String {
     format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
 }
 
+/// Whether this version of PHP has a constant.
+pub fn defined(constant: &str) -> bool {
+    match out(&Dir::new(), &[], &format!("echo json_encode(defined('{constant}'));")).as_str() {
+        "true" => true,
+        "false" => false,
+        other => panic!("{other}"),
+    }
+}
+
 /// A site of one PHP file, warmed up with its front page.
 pub struct Server(Child, String, Arc<Mutex<String>>);
 impl Server {
