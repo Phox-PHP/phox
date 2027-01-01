@@ -69,7 +69,7 @@ impl Server {
         let addr = loop {
             let line = lines.next().expect("phox did not start").unwrap();
             eprintln!("{line}"); // shown if the test fails
-            if let Some((_, addr)) = line.split_once("http://") {
+            if let Some((_, addr)) = line.split_once("listening on ").and_then(|(_, url)| url.split_once("://")) {
                 break addr.to_owned();
             }
         };
@@ -78,8 +78,11 @@ impl Server {
         std::thread::spawn(move || lines.for_each(|line| *writer.lock().unwrap() += &(line.unwrap() + "\n")));
         Self(child, addr, log)
     }
+    pub fn connect(&self) -> TcpStream {
+        TcpStream::connect(&self.1).unwrap()
+    }
     pub fn get(&self, path: &str) -> String {
-        let mut s = TcpStream::connect(&self.1).unwrap();
+        let mut s = self.connect();
         write!(s, "GET {path} HTTP/1.1\r\nhost: x\r\nproxy: evil\r\nconnection: close\r\n\r\n").unwrap();
         let mut r = String::new();
         s.read_to_string(&mut r).unwrap();

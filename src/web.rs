@@ -1,4 +1,4 @@
-//! HTTP on the outside, PHP requests on the inside.
+//! HTTP or FastCGI on the outside, PHP requests on the inside.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -13,9 +13,10 @@ use hyper_util::rt::TokioIo;
 use tokio::sync::Mutex;
 use wasmtime::{Result, bail, error::Context};
 
+use crate::fastcgi;
 use crate::sandbox::{Field, Instance, Mode, Request, Response, Sandbox, TimedOut};
 
-const MAX_BODY: usize = 32 << 20;
+pub const MAX_BODY: usize = 32 << 20;
 
 pub struct Site {
     pub sandbox: Arc<Sandbox>,
@@ -42,7 +43,7 @@ impl Site {
     }
 }
 
-fn field(name: &str, value: impl AsRef<[u8]>) -> Field {
+pub fn field(name: &str, value: impl AsRef<[u8]>) -> Field {
     Field { name: name.into(), value: value.as_ref().to_vec() }
 }
 
@@ -96,26 +97,36 @@ enum Route {
 
 /// A file that exists is served, a .php file is run, and the rest goes to index.php.
 fn route(docroot: &Path, path: &str) -> Route {
-    let mut file = docroot.to_owned();
     let decoded = percent_decode(path);
-    for part in Path::new(&decoded).components() {
-        match part {
-            Component::Normal(p) => file.push(p),
-            Component::RootDir | Component::CurDir => {}
-            _ => return Route::NotFound,
+    if Path::new(&decoded).components().any(|part| part == Component::ParentDir) {
+        return Route::NotFound;
+    }
+    match find(docroot, decoded.as_ref()) {
+        Some(file) if is_php(&file) => Route::Php(file),
+        Some(file) => Route::File(file),
+        None => {
+            let index = docroot.join("index.php");
+            if index.is_file() { Route::Php(index) } else { Route::NotFound }
         }
     }
-    let hidden = decoded.split('/').any(|p| p.starts_with('.') && p != ".well-known");
-    // Follow links before deciding, and stay inside the document root.
-    if let Ok(real) = file.canonicalize()
-        && real.is_file()
-        && real.starts_with(docroot)
-        && !hidden
-    {
-        return if real.extension().is_some_and(|e| e == "php") { Route::Php(real) } else { Route::File(real) };
+}
+
+/// A file in the document root that anyone may ask for. Links are followed, but not out of it.
+pub fn find(docroot: &Path, path: &Path) -> Option<PathBuf> {
+    let mut file = docroot.to_owned();
+    for part in path.components() {
+        match part {
+            Component::Normal(p) if p.as_encoded_bytes().starts_with(b".") && p != ".well-known" => return None,
+            Component::Normal(p) => file.push(p),
+            Component::RootDir | Component::CurDir => {}
+            _ => return None,
+        }
     }
-    let index = docroot.join("index.php");
-    if index.is_file() { Route::Php(index) } else { Route::NotFound }
+    file.canonicalize().ok().filter(|real| real.is_file() && real.starts_with(docroot))
+}
+
+pub fn is_php(file: &Path) -> bool {
+    file.extension().is_some_and(|e| e == "php")
 }
 
 pub fn percent_decode(s: &str) -> String {
@@ -138,10 +149,10 @@ pub fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-type Reply = hyper::Response<Full<Bytes>>;
+pub type Reply = hyper::Response<Bytes>;
 
-fn plain(status: u16, text: &str) -> Reply {
-    hyper::Response::builder().status(status).body(Full::from(format!("{text}\n"))).unwrap()
+pub fn plain(status: u16, text: &str) -> Reply {
+    hyper::Response::builder().status(status).body(Bytes::from(format!("{text}\n"))).unwrap()
 }
 
 async fn answer(site: &Site, peer: SocketAddr, req: hyper::Request<Incoming>) -> Reply {
@@ -151,7 +162,7 @@ async fn answer(site: &Site, peer: SocketAddr, req: hyper::Request<Incoming>) ->
         Route::File(file) => {
             return match tokio::fs::read(&file).await {
                 Ok(bytes) => {
-                    let mut r = hyper::Response::new(Full::from(bytes));
+                    let mut r = Reply::new(bytes.into());
                     r.headers_mut().insert("content-type", HeaderValue::from_static(mime(&file)));
                     r
                 }
@@ -181,14 +192,21 @@ async fn answer(site: &Site, peer: SocketAddr, req: hyper::Request<Incoming>) ->
         }
     }
 
-    match site.respond(&r).await {
+    let mut reply = run(site, &r).await;
+    reply.headers_mut().remove("content-length"); // hyper knows it
+    reply
+}
+
+/// Run PHP, and make a reply of whatever comes back.
+pub async fn run(site: &Site, request: &Request) -> Reply {
+    let uri = &request.uri;
+    match site.respond(request).await {
         Ok(response) => {
-            let mut reply = hyper::Response::new(Full::from(response.body));
+            let mut reply = Reply::new(response.body.into());
             *reply.status_mut() = hyper::StatusCode::from_u16(response.status).unwrap_or_default();
             for f in response.headers {
                 let (name, value) = (HeaderName::from_bytes(f.name.as_bytes()), HeaderValue::from_bytes(&f.value));
                 if let (Ok(name), Ok(value)) = (name, value)
-                    && name != "content-length"
                     && name != "transfer-encoding"
                 {
                     reply.headers_mut().append(name, value);
@@ -227,9 +245,9 @@ fn mime(file: &Path) -> &'static str {
     }
 }
 
-pub async fn serve(site: Arc<Site>, listen: SocketAddr) -> Result<()> {
+pub async fn serve(site: Arc<Site>, listen: SocketAddr, fastcgi: bool) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(listen).await?;
-    eprintln!("phox: listening on http://{}", listener.local_addr()?);
+    eprintln!("phox: listening on {}://{}", if fastcgi { "fastcgi" } else { "http" }, listener.local_addr()?);
     loop {
         let (stream, peer) = tokio::select! {
             conn = listener.accept() => match conn { Ok(c) => c, Err(_) => continue },
@@ -240,9 +258,17 @@ pub async fn serve(site: Arc<Site>, listen: SocketAddr) -> Result<()> {
         };
         let site = site.clone();
         tokio::spawn(async move {
+            if fastcgi {
+                if let Err(e) = fastcgi::serve(&site, stream).await
+                    && e.kind() == std::io::ErrorKind::InvalidData
+                {
+                    eprintln!("phox: {peer}: {e}");
+                }
+                return;
+            }
             let service = hyper::service::service_fn(move |req| {
                 let site = site.clone();
-                async move { Ok::<_, Infallible>(answer(&site, peer, req).await) }
+                async move { Ok::<_, Infallible>(answer(&site, peer, req).await.map(Full::new)) }
             });
             let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
         });

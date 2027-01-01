@@ -25,7 +25,7 @@ target/release/phox serve --app examples/site --warmup /          # http://127.0
 |---|---|
 | `--allow-read DIR` | read a directory (`run` grants the script's own, `serve` the app's) |
 | `--allow-write DIR` | read and write a directory |
-| `--allow-tmp` | an empty `/tmp` for each request, deleted afterwards. Uploads need it |
+| `--allow-tmp` | an empty `/tmp` for each request, deleted afterwards. Uploads need it, and so do bodies over 2 MB |
 | `--allow-net HOST[:PORT]` | connect to a host over TCP, and say anything |
 | `--allow-net https://HOST[:PORT]` | only send HTTP requests to this site. `*.example.com` and `*` work too |
 | `--allow-insecure-tls HOST` | PHP may turn off the certificate check for this host |
@@ -35,7 +35,8 @@ target/release/phox serve --app examples/site --warmup /          # http://127.0
 | `--db-connections N` | the most connections to each database, 16 by default |
 | `--memory MIB`, `--timeout SECONDS` | hard limits that PHP cannot raise |
 
-`serve` has `--refresh-after SECONDS` too, see [Changed files](#changed-files).
+`serve` has `--refresh-after SECONDS` too, see [Changed files](#changed-files), and `--fastcgi`, see
+[Behind a web server](#behind-a-web-server).
 
 Grants add up. `--box DIR` or `PHOX_BOX=DIR` uses the parts of another box, say one with PHP 7.4,
 see [The parts](#the-parts).
@@ -55,6 +56,7 @@ can stay in the snapshot. Only warm up with pages that anyone may see.
 - `src/policy.rs`: the grants. A name is only sent to a DNS server if it was granted.
 - `src/net.rs`: the connections. `src/tls.rs`: encryption and certificates. `src/http.rs`: reads
   the requests to a site, and refuses what two servers could understand differently.
+- `src/web.rs`: HTTP, and which file answers a URL. `src/fastcgi.rs`: the same job for a web server.
 - `src/rules.rs`: asks your rules. `rules/` is the box they run in.
 - `src/parts.rs`: joins the parts of the box.
 - `src/changes.rs`: notices changed PHP files, and decides when to take a new snapshot.
@@ -65,6 +67,28 @@ can stay in the snapshot. Only warm up with pages that anyone may see.
   and the changes to PHP itself, are in [components][components].
 - `vendor/wasmtime-wizer/`: Wizer 52.0.1, which takes the snapshot, with one line changed. It
   cannot snapshot a box made of parts otherwise ([#15831][15831]).
+
+## Behind a web server
+
+With `--fastcgi`, phox takes the place of PHP-FPM behind Caddy or nginx:
+
+```sh
+target/release/phox serve --app examples/site --warmup / --fastcgi --listen 127.0.0.1:9000
+```
+
+```caddyfile
+example.com {
+	root * /srv/site/public
+	php_fastcgi 127.0.0.1:9000
+	file_server
+}
+```
+
+- phox only runs `.php` files in its own document root. The web server may see that directory at
+  another path, such as in a container.
+- PHP's settings come from `--ini`. phox ignores `PHP_VALUE` and `PHP_ADMIN_VALUE`.
+- FastCGI has no passwords. Whoever can connect can start every PHP file in the document root, and say
+  who the visitor is. So listen where only the web server can connect.
 
 ## Changed files
 

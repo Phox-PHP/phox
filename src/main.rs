@@ -1,5 +1,6 @@
 mod changes;
 mod database;
+mod fastcgi;
 mod http;
 mod mysql;
 mod net;
@@ -40,12 +41,16 @@ enum Command {
         grants: Grants,
         script: PathBuf,
     },
-    /// Serve a site over HTTP.
+    /// Serve a site over HTTP, or to a web server.
     Serve {
         #[command(flatten)]
         site: Site,
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: std::net::SocketAddr,
+        /// Speak FastCGI instead of HTTP, to a web server such as Caddy or nginx. Whoever can connect
+        /// can start every PHP file in the document root, and say who the visitor is.
+        #[arg(long)]
+        fastcgi: bool,
         /// Changed PHP files are noticed at once, but compiled for each request. Once they stay
         /// the same for this long, take a new snapshot that has them. 0 turns that off.
         #[arg(long, value_name = "SECONDS", default_value_t = 60)]
@@ -166,12 +171,12 @@ async fn run() -> Result<ExitCode> {
                 },
             }
         }
-        Command::Serve { site, listen, refresh_after } => {
+        Command::Serve { site, listen, fastcgi, refresh_after } => {
             let site = Arc::new(site.open().await?);
             if refresh_after > 0 {
                 tokio::spawn(site.sandbox.clone().refresh(Duration::from_secs(refresh_after)));
             }
-            web::serve(site, listen).await?;
+            web::serve(site, listen, fastcgi).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Bench { site, requests, concurrency, show, url } => {
