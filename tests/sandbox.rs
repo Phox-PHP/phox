@@ -96,8 +96,9 @@ fn runaway_scripts_end() {
         assert_eq!(run(&d, &[arg], php).status.code(), Some(124), "{php}");
         assert!(start.elapsed() < Duration::from_secs(10), "{php}");
     }
-    // Security fixes for old versions make them end at once.
-    let old = out(&d, &[], "echo PHP_VERSION_ID;").parse::<u32>().unwrap() < 80200;
+    // Security fixes for old versions make them end at once. There are none for 5.3.
+    let version: u32 = out(&d, &[], "echo PHP_VERSION_ID;").parse().unwrap();
+    let old = (50600..80200).contains(&version);
     assert_eq!(run(&d, &[], "$a = array(); while (true) $a[] = str_repeat('x', 1 << 20);").status.code(), Some(if old { 1 } else { 255 }));
     let o = run(&d, &["--memory=200"], "ini_set('memory_limit', -1); $a = array(); while (true) $a[] = str_repeat('x', 1 << 20);");
     assert!(!o.status.success());
