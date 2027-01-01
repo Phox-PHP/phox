@@ -36,8 +36,17 @@ plugins from the admin page needs more than that, and there is no answer to that
 - **Cheaper snapshots.** The compiler starts from scratch each time, though only the data is
   new and the code is the same. Wasmtime can cache compiled functions.
 
+## Sizes over 4 GB
+
+PHP's integers have 64 bits in a box, but its sizes have 32, and PHP converts between the two without a
+check, as they are equally wide elsewhere. So `substr('abc', 0, 4294967297)` is `'a'`, and
+`new SplFixedArray(4294967297)` lets a script write outside that array, though never outside the box.
+PHP has about 160 such places. They belong into a patch in Phox-PHP/components, or the box needs
+memory with 64-bit addresses.
+
 ## Network
 
+- **IPv6 for PHP's own streams**, such as `fsockopen()`. curl has it.
 - **TLS for PHP's own streams** (`https://` and `ssl://`, so `file_get_contents()` and mail) and for
   database connections. `src/tls.rs` could serve both.
 - **HTTP/2** for curl. With a grant for a site, `src/http.rs` would have to read it too.
