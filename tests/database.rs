@@ -14,24 +14,24 @@ const GRANT: &str = "--allow-db=main=PHOX_TEST_DB";
 /// Everything that a connection can remember, one thing per line.
 const LOOK: &str = r#"
     $db = new PDO('mysql:host=main;charset=utf8mb4'); $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-    $one = fn($sql) => json_encode($db->query($sql)->fetchAll(PDO::FETCH_NUM));
+    $one = function ($sql) use ($db) { return json_encode($db->query($sql)->fetchAll(PDO::FETCH_NUM)); };
     // First of all, as SET TRANSACTION is for the next statement only.
     try { echo 'write=', $db->exec('DELETE FROM phox_other WHERE a = 9'), "\n"; } catch (PDOException $e) { echo 'write=', $e->errorInfo[1], "\n"; }
     echo 'id=', $db->query('SELECT CONNECTION_ID()')->fetchColumn(), "\n";
-    foreach ([
+    foreach (array(
         'last id' => 'SELECT LAST_INSERT_ID(), ROW_COUNT(), FOUND_ROWS()', 'warnings' => 'SHOW WARNINGS',
         'database' => 'SELECT DATABASE()', 'role' => 'SELECT CURRENT_ROLE()', 'user' => 'SELECT CURRENT_USER()',
         'variable' => 'SELECT @mine', 'lock' => "SELECT IS_USED_LOCK('phox')",
         'committed' => 'SELECT COUNT(*) FROM phox_t', 'charset of literals' => "SELECT CHARSET('x'), COLLATION('x')",
         'profiles' => 'SHOW PROFILES', 'optimizer trace' => 'SELECT QUERY FROM information_schema.OPTIMIZER_TRACE',
-    ] as $name => $sql) echo "$name=", $one($sql), "\n";
-    foreach (['temporary table' => 'SELECT * FROM phox_tmp', 'prepared' => 'EXECUTE phox_s', 'handler' => 'HANDLER phox_t READ FIRST',
-        'savepoint' => 'ROLLBACK TO phox_sp', 'table locks' => 'SELECT COUNT(*) FROM phox_other', 'xa' => "XA END 'phox'"] as $name => $sql) {
+    ) as $name => $sql) echo "$name=", $one($sql), "\n";
+    foreach (array('temporary table' => 'SELECT * FROM phox_tmp', 'prepared' => 'EXECUTE phox_s', 'handler' => 'HANDLER phox_t READ FIRST',
+        'savepoint' => 'ROLLBACK TO phox_sp', 'table locks' => 'SELECT COUNT(*) FROM phox_other', 'xa' => "XA END 'phox'") as $name => $sql) {
         try { echo "$name=", $one($sql), "\n"; } catch (PDOException $e) { echo "$name=", $e->errorInfo[1], "\n"; }
     }
     echo 'in transaction=', json_encode($db->inTransaction()), "\n";
     foreach ($db->query('SHOW SESSION VARIABLES')->fetchAll(PDO::FETCH_KEY_PAIR) as $k => $v)
-        if (!in_array($k, ['timestamp', 'rand_seed1', 'rand_seed2', 'pseudo_thread_id', 'statement_id', 'gtid_executed'])) echo "@@$k=$v\n";
+        if (!in_array($k, array('timestamp', 'rand_seed1', 'rand_seed2', 'pseudo_thread_id', 'statement_id', 'gtid_executed'))) echo "@@$k=$v\n";
 "#;
 
 fn state(text: &str) -> BTreeMap<String, String> {
@@ -49,14 +49,15 @@ fn connections_forget_everything_between_requests() {
         $db->setAttribute(PDO::ATTR_EMULATE_PREPARES, false);
         echo $db->query('SELECT CONNECTION_ID()')->fetchColumn();
         $changed = 0;
-        foreach ($db->query("SHOW SESSION VARIABLES")->fetchAll(PDO::FETCH_NUM) as [$k, $v]) {
+        foreach ($db->query("SHOW SESSION VARIABLES")->fetchAll(PDO::FETCH_NUM) as $row) {
+            list($k, $v) = $row;
             // Whatever a session can set, set it to something else.
-            $other = is_numeric($v) ? $v + 1 : (['ON' => 'OFF', 'OFF' => 'ON'][$v] ?? null);
-            if (in_array($k, ['sql_slave_skip_counter', // MariaDB keeps this one for the whole server
+            $other = is_numeric($v) ? $v + 1 : ($v == 'ON' ? 'OFF' : ($v == 'OFF' ? 'ON' : null));
+            if (in_array($k, array('sql_slave_skip_counter', // MariaDB keeps this one for the whole server
                 'sql_log_bin', 'autocommit', 'max_execution_time', 'sql_select_limit', 'transaction_read_only', 'tx_read_only',
                 'profiling', 'big_tables', 'sql_safe_updates', 'sql_big_selects', 'max_join_size', 'net_read_timeout', 'pseudo_replica_mode',
                 'pseudo_slave_mode', 'gtid_next', 'transaction_write_set_extraction', 'original_commit_timestamp', 'immediate_server_version',
-                'original_server_version', 'max_allowed_packet'])) continue;
+                'original_server_version', 'max_allowed_packet'))) continue;
             try { if ($other !== null) { $db->exec("SET SESSION `$k` = $other"); $changed++; } } catch (PDOException $e) {}
         }
         echo " $changed";
@@ -107,7 +108,7 @@ fn connections_forget_everything_between_requests() {
         define('MYSQL', PHP_VERSION_ID < 80400 ? 'PDO::MYSQL_ATTR_' : 'Pdo\Mysql::ATTR_');
         switch (strtok($_SERVER['REQUEST_URI'], '?')) {{
             case '/setup':
-                $db = new PDO('mysql:host=main', null, null, [constant(MYSQL . 'MULTI_STATEMENTS') => true]);
+                $db = new PDO('mysql:host=main', null, null, defined(MYSQL . 'MULTI_STATEMENTS') ? array(constant(MYSQL . 'MULTI_STATEMENTS') => true) : array());
                 $db->exec("DROP TABLE IF EXISTS phox_t, phox_other; CREATE TABLE phox_t (id INT AUTO_INCREMENT PRIMARY KEY, n INT) ENGINE=InnoDB;
                     CREATE TABLE phox_other (a INT); INSERT INTO phox_t VALUES (NULL, 0);
                     DROP ROLE IF EXISTS phox_role; CREATE ROLE phox_role; GRANT phox_role TO CURRENT_USER()");
@@ -145,7 +146,7 @@ fn a_request_that_dies_takes_its_work_with_it() {
                 $db->query('WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 900) SELECT SLEEP(0.1) AS phox_sleeps FROM n'); break;
             case '/sleepers': echo $db->query("SELECT COUNT(*) FROM information_schema.processlist WHERE info LIKE '%phox_sleeps%' AND id <> CONNECTION_ID()")->fetchColumn(); break;
             case '/loop': $db->beginTransaction(); $db->exec('UPDATE phox_row SET n = 99'); while (true);
-            case '/crash': $db->beginTransaction(); $db->exec('UPDATE phox_row SET n = 99'); $a = []; for ($i = 0; $i < 200000; $i++) $a = [$a]; serialize($a);
+            case '/crash': $db->beginTransaction(); $db->exec('UPDATE phox_row SET n = 99'); $a = array(); for ($i = 0; $i < 200000; $i++) $a = array($a); serialize($a);
             case '/add': $db->exec('SET innodb_lock_wait_timeout = 1'); $db->exec('UPDATE phox_row SET n = n + 1'); echo $db->query('SELECT n FROM phox_row')->fetchColumn(); break;
         }"#);
     s.body("/setup");
@@ -183,7 +184,7 @@ fn php_gets_the_database_but_not_the_way_to_it() {
     assert_eq!(out(&d, &[GRANT], &open("main", ", 'readonly'")), "1045");
     assert_eq!(out(&d, &[GRANT], &format!("echo @fsockopen('127.0.0.1', {port}) ? 'yes' : 'no';")), "no");
 
-    let seen = out(&d, &[GRANT], "$db = new PDO('mysql:host=main'); var_dump(getenv(), $GLOBALS, $db); phpinfo();
+    let seen = out(&d, &[GRANT], "$db = new PDO('mysql:host=main'); var_dump(PHP_VERSION_ID < 70100 ? $_ENV : getenv(), $GLOBALS, $db); phpinfo();
         try { $db->query('nope'); } catch (Exception $e) { echo $e; } try { new PDO('mysql:host=main;dbname=nope'); } catch (Exception $e) { echo $e; }");
     assert!(seen.contains("Unknown database") && !seen.contains(password) && !seen.contains(port), "{seen}");
 }
@@ -195,27 +196,28 @@ fn options_that_keep_an_app_safe_work() {
     std::fs::write(d.path("app/data.csv"), "1\n").unwrap();
     let r = out(&d, &[GRANT], r#"
         define('MYSQL', PHP_VERSION_ID < 80400 ? 'PDO::MYSQL_ATTR_' : 'Pdo\Mysql::ATTR_');
-        $try = function (callable $f) { try { echo json_encode($f()), ' '; } catch (PDOException $e) { echo $e->errorInfo[1], ' '; } };
-        $single = new PDO('mysql:host=main', null, null, [constant(MYSQL . 'MULTI_STATEMENTS') => false, PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
-        $try(fn() => $single->query('SELECT 1; SELECT 2')->fetchAll(PDO::FETCH_NUM));
-        $try(fn() => $single->query("SELECT 'one'")->fetchAll(PDO::FETCH_NUM));
+        $try = function ($f) { try { echo json_encode($f()), ' '; } catch (PDOException $e) {
+            echo $e->errorInfo ? $e->errorInfo[1] : $e->getCode(), ' '; // old versions only have a code if they cannot connect
+        } };
+        $single = new PDO('mysql:host=main', null, null, array(constant(MYSQL . 'MULTI_STATEMENTS') => false, PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION));
+        $try(function () use ($single) { return $single->query('SELECT 1; SELECT 2')->fetchAll(PDO::FETCH_NUM); });
+        $try(function () use ($single) { return $single->query("SELECT 'one'")->fetchAll(PDO::FETCH_NUM); });
 
         // Quoting depends on the mode of the server, also after an error.
         $db = new PDO('mysql:host=main');
         $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
         $evil = "\\' OR 1=1 -- ";
-        $same = fn() => $db->query('SELECT ' . $db->quote($evil))->fetchColumn() === $evil;
+        $same = function () use ($db, $evil) { return $db->query('SELECT ' . $db->quote($evil))->fetchColumn() === $evil; };
         $try($same);
         $db->exec("SET sql_mode = 'NO_BACKSLASH_ESCAPES'");
         $try($same);
-        $try(fn() => $db->exec('nope'));
+        $try(function () use ($db) { return $db->exec('nope'); });
         $try($same);
 
         $db->exec('CREATE TEMPORARY TABLE phox_csv (a INT)');
-        $try(fn() => $db->exec("LOAD DATA LOCAL INFILE '" . __DIR__ . "/data.csv' INTO TABLE phox_csv"));
-        $tls = fn() => new PDO('mysql:host=main', null, null, [constant(MYSQL . 'SSL_CA') => '/ca.pem']);
-        $try($tls);
-        $try(fn() => new PDO('mysql:host=main;charset=gbk'));
+        $try(function () use ($db) { return $db->exec("LOAD DATA LOCAL INFILE '" . __DIR__ . "/data.csv' INTO TABLE phox_csv"); });
+        $try(function () { return new PDO('mysql:host=main', null, null, array(constant(MYSQL . 'SSL_CA') => '/ca.pem')); });
+        $try(function () { return new PDO('mysql:host=main;charset=gbk'); });
     "#);
     let refused = if r.contains("4166") { 4166 } else { 3948 }; // MariaDB or MySQL
     assert_eq!(r, format!("1064 [[\"one\"]] true true 1064 true {refused} 2026 2019 "));
@@ -226,13 +228,13 @@ fn options_that_keep_an_app_safe_work() {
 fn connections_are_shared_out_fairly() {
     let d = Dir::new();
     let s = Server::new(&d, &[GRANT, "--db-connections=10"], r#"
-        $open = fn($o = []) => new PDO('mysql:host=main', null, null, $o);
-        $id = fn($db) => $db->query('SELECT CONNECTION_ID()')->fetchColumn();
+        $open = function ($o = array()) { return new PDO('mysql:host=main', null, null, $o); };
+        $id = function ($db) { return $db->query('SELECT CONNECTION_ID()')->fetchColumn(); };
         switch ($_SERVER['REQUEST_URI']) {
             case '/': case '/id': echo $id($open()); break; // also during the warm-up
-            case '/greedy': $all = []; try { while (true) $all[] = $open(); } catch (PDOException $e) { echo count($all), ' ', $e->getCode(); } break;
+            case '/greedy': $all = array(); try { while (true) $all[] = $open(); } catch (PDOException $e) { echo count($all), ' ', $e->getCode(); } break;
             case '/persistent':
-                $a = $open([PDO::ATTR_PERSISTENT => true]); $b = $open([PDO::ATTR_PERSISTENT => true]);
+                $a = $open(array(PDO::ATTR_PERSISTENT => true)); $b = $open(array(PDO::ATTR_PERSISTENT => true));
                 echo $id($a) === $id($b) ? 'shared ' : 'two ';
                 $a->exec('SET @x = 1'); $a = null; echo $b->query('SELECT @x')->fetchColumn(); break;
         }"#);

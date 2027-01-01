@@ -155,10 +155,16 @@ impl Setup {
     }
 }
 
+/// Old versions of PHP have no names for these, but pass the numbers on.
+const NAMES: &str = "foreach (array('CURL_SSLVERSION_TLSv1_0' => 4, 'CURL_SSLVERSION_TLSv1_3' => 7,
+    'CURL_SSLVERSION_MAX_TLSv1_1' => 5 << 16, 'CURL_SSLVERSION_MAX_TLSv1_2' => 6 << 16) as $name => $number) {
+        defined($name) or define($name, $number);
+    }";
+
 fn get(url: &str, options: &str) -> String {
     format!(
-        "$c = curl_init('{url}');
-        curl_setopt_array($c, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 20, {options}]) or exit('bad option');
+        "{NAMES} $c = curl_init('{url}');
+        curl_setopt_array($c, array(CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 20, {options})) or exit('bad option');
         $r = curl_exec($c);
         echo $r === false ? 'error ' . curl_errno($c) . ': ' . curl_error($c) : $r;"
     )
@@ -186,13 +192,13 @@ fn bytes_arrive_as_they_were_sent() {
     let php = format!(
         "$body = file_get_contents(__DIR__ . '/body'); $url = 'https://localhost:{}';
         $m = curl_multi_init();
-        foreach (['/bytes/{n}', '/bytes/60000', '/', '/', '/bytes/1', '/'] as $i => $path) {{
+        foreach (array('/bytes/{n}', '/bytes/60000', '/', '/', '/bytes/1', '/') as $i => $path) {{
             $c[$i] = curl_init($url . $path);
-            curl_setopt_array($c[$i], [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 20]);
+            curl_setopt_array($c[$i], array(CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 20));
             curl_multi_add_handle($m, $c[$i]);
         }}
         curl_setopt($c[2], CURLOPT_POSTFIELDS, $body);
-        curl_setopt_array($c[3], [CURLOPT_UPLOAD => true, CURLOPT_INFILE => fopen('php://memory', 'w+')]);
+        curl_setopt_array($c[3], array(CURLOPT_UPLOAD => true, CURLOPT_INFILE => fopen('php://memory', 'w+')));
         $f = fopen('php://memory', 'w+'); fwrite($f, substr($body, 0, 90000)); rewind($f);
         curl_setopt($c[3], CURLOPT_INFILE, $f); // no size, so it comes in chunks
         do {{ curl_multi_exec($m, $running); curl_multi_select($m); }} while ($running);
@@ -212,7 +218,7 @@ fn a_connection_serves_several_requests() {
     let php = get(&format!("https://localhost:{}/1", s.port), "")
         + "curl_setopt($c, CURLOPT_POSTFIELDS, 'x'); curl_exec($c);
         $url = curl_getinfo($c, CURLINFO_EFFECTIVE_URL);
-        curl_setopt_array($c, [CURLOPT_URL => $url, CURLOPT_HTTPGET => true]);
+        curl_setopt_array($c, array(CURLOPT_URL => $url, CURLOPT_HTTPGET => true));
         echo curl_exec($c), curl_getinfo($c, CURLINFO_NUM_CONNECTS);";
     let reply = out(&s.d, &[&s.grant()], &php);
     assert!(reply.matches("connection 0").count() == 2 && reply.ends_with('0'), "{reply}");
@@ -351,17 +357,21 @@ fn other_options_for_tls() {
     if defined("CURLOPT_SSL_EC_CURVES") {
         assert!(verbose("CURLOPT_SSL_EC_CURVES => 'P-384'").contains(" / secp384r1, "));
     }
-    assert!(verbose("CURLOPT_TLS13_CIPHERS => 'TLS_CHACHA20_POLY1305_SHA256'").contains(" / TLS_CHACHA20_POLY1305_SHA256 / "));
+    if defined("CURLOPT_TLS13_CIPHERS") {
+        assert!(verbose("CURLOPT_TLS13_CIPHERS => 'TLS_CHACHA20_POLY1305_SHA256'").contains(" / TLS_CHACHA20_POLY1305_SHA256 / "));
+    }
     assert!(verbose("CURLOPT_SSL_CIPHER_LIST => 'ECDHE-ECDSA-AES128-GCM-SHA256', CURLOPT_SSLVERSION => CURL_SSLVERSION_MAX_TLSv1_2")
         .contains(" / TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 / "));
     // What plugins copy from each other.
     assert!(info("CURLOPT_SSL_CIPHER_LIST => 'DEFAULT@SECLEVEL=1'", "").contains("GET / "));
     assert!(info("CURLOPT_SSLVERSION => CURL_SSLVERSION_MAX_TLSv1_1", "").starts_with("error 35:"));
     assert!(info("CURLOPT_SSLVERSION => CURL_SSLVERSION_TLSv1_0 | CURL_SSLVERSION_MAX_TLSv1_1", "").starts_with("error 35: TLS 1.2 is the oldest"));
-    assert!(info("CURLOPT_CERTINFO => true", "echo curl_getinfo($c, CURLINFO_CERTINFO)[0]['Cert'];").contains("BEGIN CERTIFICATE"));
+    assert!(info("CURLOPT_CERTINFO => true", "$all = curl_getinfo($c, CURLINFO_CERTINFO); echo $all[0]['Cert'];").contains("BEGIN CERTIFICATE"));
     let pin = "base64_encode(hash('sha256', base64_decode(preg_replace('/-.*-|\\s/', '', file_get_contents(__DIR__ . '/public.pem'))), true))";
-    assert!(info(&format!("CURLOPT_PINNEDPUBLICKEY => 'sha256//AAAA;sha256//' . {pin}"), "").contains("GET / "));
-    assert!(info("CURLOPT_PINNEDPUBLICKEY => 'sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='", "").starts_with("error 90:"));
+    if defined("CURLOPT_PINNEDPUBLICKEY") {
+        assert!(info(&format!("CURLOPT_PINNEDPUBLICKEY => 'sha256//AAAA;sha256//' . {pin}"), "").contains("GET / "));
+        assert!(info("CURLOPT_PINNEDPUBLICKEY => 'sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='", "").starts_with("error 90:"));
+    }
     assert!(s.get(&[&s.grant()], "/cut", "").starts_with("error 56:"));
 }
 
@@ -370,18 +380,22 @@ fn a_grant_for_a_site_is_not_for_its_neighbours() {
     let s = Setup::new();
     let get = |options: &str| s.get(&[&s.grant()], "/", options);
     // curl goes to the right address, and then asks for someone else.
-    let reply = get("CURLOPT_HTTPHEADER => ['Host: evil.example']");
+    let reply = get("CURLOPT_HTTPHEADER => array('Host: evil.example')");
     assert!(reply.contains("error 55: the Host header says \"evil.example\"") && reply.contains("phox: refused:"), "{reply}");
-    assert!(get("CURLOPT_REQUEST_TARGET => 'https://evil.example/'").contains("error 55:"));
+    if defined("CURLOPT_REQUEST_TARGET") {
+        assert!(get("CURLOPT_REQUEST_TARGET => 'https://evil.example/'").contains("error 55:"));
+    }
     assert!(get("CURLOPT_CUSTOMREQUEST => \"GET / HTTP/1.1\\r\\nHost: evil.example\\r\\n\\r\\nGET\"").contains("error 55:"));
-    assert!(get("CURLOPT_HTTPHEADER => ['Upgrade: websocket']").contains("error 55:"));
-    let reply = out(&s.d, &[&s.grant()], &self::get(&format!("https://evil.example:{}/", s.port),
-        &format!("CURLOPT_CONNECT_TO => ['::localhost:{}']", s.port)));
-    assert!(reply.starts_with("error 35: PHP is not allowed to reach https://evil.example"), "{reply}");
+    assert!(get("CURLOPT_HTTPHEADER => array('Upgrade: websocket')").contains("error 55:"));
+    if defined("CURLOPT_CONNECT_TO") {
+        let reply = out(&s.d, &[&s.grant()], &self::get(&format!("https://evil.example:{}/", s.port),
+            &format!("CURLOPT_CONNECT_TO => array('::localhost:{}')", s.port)));
+        assert!(reply.starts_with("error 35: PHP is not allowed to reach https://evil.example"), "{reply}");
+    }
     // PHP speaks for itself, without TLS, as it would to a database.
     let raw = |port: u16, grant: &str, text: &str| {
         out(&s.d, &[grant], &format!(
-            "$f = stream_socket_client('tcp://127.0.0.1:{port}'); var_dump(@fwrite($f, {text}));
+            "$f = stream_socket_client('tcp://127.0.0.1:{port}'); var_dump((bool) @fwrite($f, {text}));
             var_dump(stream_get_contents($f));"))
     };
     let reply = raw(s.port, &s.grant(), "\"GET / HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n\"");

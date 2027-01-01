@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 
 mod common;
-use common::{Dir, Server, out};
+use common::{Dir, Server, defined, out};
 
 /// A web server that sends back the head of each request.
 fn echo() -> u16 {
@@ -29,9 +29,10 @@ fn echo() -> u16 {
 }
 
 const GET: &str = "
-    function get($url, $options = []) {
+    function get($url, $options = array()) {
         $c = curl_init($url);
-        curl_setopt_array($c, $options + [CURLOPT_RETURNTRANSFER => true, CURLOPT_PATH_AS_IS => true]);
+        if (defined('CURLOPT_PATH_AS_IS')) $options[CURLOPT_PATH_AS_IS] = true;
+        curl_setopt_array($c, $options + array(CURLOPT_RETURNTRANSFER => true));
         $r = curl_exec($c);
         return $r === false ? 'error ' . curl_errno($c) . ': ' . curl_error($c) : strtok($r, \"\\r\");
     }
@@ -59,27 +60,31 @@ fn rules_decide_about_each_request() {
             if (/^\\/v[12]\\//.test(action.path)) return phox.Result.YES;
         });";
     let get = |target: &str, options: &str| {
-        let php = format!("echo get('http://localhost:{port}{target}', [{options}]);");
+        let php = format!("echo get('http://localhost:{port}{target}', array({options}));");
         with(&d, &[&grant], rules, &php)
     };
     assert_eq!(get("/v1/a", ""), "GET /v1/a HTTP/1.1");
     assert_eq!(get("/search?q=ä", ""), "GET /search?q=ä HTTP/1.1");
-    assert_eq!(get("/a", "CURLOPT_POSTFIELDS => '', CURLOPT_HTTPHEADER => ['X-Key: a', 'x-key: b']"), "POST /a HTTP/1.1");
+    assert_eq!(get("/a", "CURLOPT_POSTFIELDS => '', CURLOPT_HTTPHEADER => array('X-Key: a', 'x-key: b')"), "POST /a HTTP/1.1");
     let refused = get("/v3/a", "");
     assert!(refused.contains(&format!("phox: refused: GET http://localhost:{port}/v3/a: no rule allows it\n")), "{refused}");
     assert!(get("/a", "CURLOPT_POSTFIELDS => ''").contains("no rule allows it"));
     assert!(get("/forbidden/a", "").contains("a rule forbids it"));
 
     // These could be anything for the server, so rules cannot say something useful about them.
+    let has_path_as_is = defined("CURLOPT_PATH_AS_IS");
     for path in ["/v1/../forbidden/a", "/v1/%2e%2E/forbidden/a", "/v1/..%2fforbidden/a", "/v1/..;/forbidden/a"] {
-        assert!(get(path, "").contains("the path has . or .. in it"), "{path}");
+        // Old versions of PHP cannot tell curl to leave such a path alone.
+        assert!(!has_path_as_is || get(path, "").contains("the path has . or .. in it"), "{path}");
+        let php = format!("$s = fsockopen('localhost', {port}); fwrite($s, \"GET {path} HTTP/1.1\\r\\nHost: localhost:{port}\\r\\n\\r\\n\");");
+        assert!(with(&d, &[&grant], rules, &php).contains("the path has . or .. in it"), "{path}");
     }
 
     // One connection, several requests: each is asked about.
     let php = format!("
         $c = curl_init();
-        foreach (['/v1/a', '/v2/b', '/v3/c', '/v1/d'] as $path) {{
-            curl_setopt_array($c, [CURLOPT_URL => \"http://localhost:{port}$path\", CURLOPT_RETURNTRANSFER => true]);
+        foreach (array('/v1/a', '/v2/b', '/v3/c', '/v1/d') as $path) {{
+            curl_setopt_array($c, array(CURLOPT_URL => \"http://localhost:{port}$path\", CURLOPT_RETURNTRANSFER => true));
             echo curl_exec($c) === false ? 'no' : 'yes', ' ';
         }}");
     assert!(with(&d, &[&grant], rules, &php).starts_with("yes yes no yes "));

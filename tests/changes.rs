@@ -63,7 +63,7 @@ fn a_warmup_that_fails_does_no_harm() {
     part(&d, "return 1;");
     let s = Server::new(&d, &["--refresh-after=1", "--allow-env=TOKEN"], INDEX);
     // Only requests see the variable, a warm-up does not.
-    part(&d, "if (!getenv('TOKEN')) throw new Exception; return getenv('TOKEN');");
+    part(&d, "if (!getenv('TOKEN')) throw new Exception('no token'); return getenv('TOKEN');");
     wait_for(&s, || s.log().contains("the old snapshot stays"));
     assert!(s.log().contains("warm-up request / failed with status 500"), "{}", s.log());
     assert_eq!(s.body("/"), "t0k3n compiled");

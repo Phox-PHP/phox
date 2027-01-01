@@ -1,4 +1,5 @@
-//! Runs PHP through the real binary.
+//! Runs PHP through the real binary. All PHP in these tests is written for 5.3, so that the same tests
+//! run with every version.
 #![allow(dead_code)] // each test program uses a part of it
 
 use std::io::{BufRead, BufReader, Read, Write};

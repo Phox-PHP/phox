@@ -56,10 +56,10 @@ fn curl_can_log_in_with_a_digest() {
         });
         let php = format!("
             $c = curl_init('http://127.0.0.1:{port}/page');
-            curl_setopt_array($c, [CURLOPT_RETURNTRANSFER => true, CURLOPT_HTTPAUTH => CURLAUTH_DIGEST, CURLOPT_USERPWD => 'me:pw']);
+            curl_setopt_array($c, array(CURLOPT_RETURNTRANSFER => true, CURLOPT_HTTPAUTH => CURLAUTH_DIGEST, CURLOPT_USERPWD => 'me:pw'));
             preg_match_all('/(\\w+)=\"?([^\",]+)/', curl_exec($c), $m);
             $v = array_combine($m[1], $m[2]);
-            $h = fn ($s) => hash(strtolower(strtr('{algorithm}', ['-' => ''])), $s);
+            $h = function ($s) {{ return hash(strtolower(str_replace('-', '', '{algorithm}')), $s); }};
             echo $v['response'] === $h($h('me:r:pw') . \":n:$v[nc]:$v[cnonce]:auth:\" . $h('GET:/page')) ? 'right' : 'wrong';");
         assert_eq!(out(&d, &[&format!("--allow-net=127.0.0.1:{port}")], &php), "right");
     }
@@ -71,9 +71,9 @@ fn requests_do_not_share_random_numbers() {
     // The warm-up uses curl's generator, so its state is in the snapshot.
     let s = Server::new(&d, &["--allow-net=127.0.0.1"], &format!(
         "$c = curl_init('http://127.0.0.1:{port}/');
-        curl_setopt_array($c, [CURLOPT_RETURNTRANSFER => true, CURLOPT_POSTFIELDS => ['a' => 'b']]);
+        curl_setopt_array($c, array(CURLOPT_RETURNTRANSFER => true, CURLOPT_POSTFIELDS => array('a' => 'b')));
         echo preg_match('/boundary=(\\S+)/', (string) curl_exec($c), $m) ? $m[1] : 'none', ' ',
-            random_int(0, PHP_INT_MAX), ' ', mt_rand(), ' ', uniqid(), ' ', spl_object_hash(new stdClass) ? '' : '';"
+            function_exists('random_int') ? random_int(0, PHP_INT_MAX) : lcg_value(), ' ', mt_rand(), ' ', uniqid(), ' ', spl_object_hash(new stdClass) ? '' : '';"
     ));
     let replies: Vec<String> = (0..4).map(|_| s.body("/")).collect();
     for i in 0..4 {

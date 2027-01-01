@@ -13,8 +13,8 @@ fn files_outside_the_grants_do_not_exist() {
     std::os::unix::fs::symlink(d.path("secret.txt"), d.path("app/link")).unwrap();
     let secret = d.path("secret.txt");
     let r = out(&d, &[], &format!(
-        "foreach (['{secret}', __DIR__.'/../secret.txt', __DIR__.'/link', '/etc/passwd', '/proc/self/environ',
-            'php://filter/read=string.rot13/resource={secret}', 'file://{secret}'] as $f) echo var_export(@file_get_contents($f), true), ' ';
+        "foreach (array('{secret}', __DIR__.'/../secret.txt', __DIR__.'/link', '/etc/passwd', '/proc/self/environ',
+            'php://filter/read=string.rot13/resource={secret}', 'file://{secret}') as $f) echo var_export(@file_get_contents($f), true), ' ';
          var_dump(@file_put_contents(__DIR__.'/new', 'x'), @symlink('{secret}', __DIR__.'/l2'), @rename(__FILE__, '/x'), @unlink(__FILE__));"
     ));
     assert_eq!(r, "false false false false false false false bool(false)\nbool(false)\nbool(false)\nbool(false)\n");
@@ -36,7 +36,7 @@ fn a_write_grant_covers_its_directory_only() {
 #[test]
 fn no_processes() {
     let d = Dir::new();
-    let r = out(&d, &[], "foreach (['shell_exec', 'exec', 'system', 'passthru'] as $f) echo @$f('id') ?: '-'; echo @popen('id', 'r') ? 'yes' : '-', function_exists('proc_open') ? 'yes' : '-', extension_loaded('ffi') ? 'yes' : '-';");
+    let r = out(&d, &[], "foreach (array('shell_exec', 'exec', 'system', 'passthru') as $f) echo @$f('id') ?: '-'; echo @popen('id', 'r') ? 'yes' : '-', function_exists('proc_open') ? 'yes' : '-', extension_loaded('ffi') ? 'yes' : '-';");
     assert_eq!(r, "-------");
 }
 
@@ -74,8 +74,10 @@ fn a_warmup_that_tried_the_network_does_no_harm() {
 #[test]
 fn the_environment_is_private() {
     let d = Dir::new();
-    assert_eq!(out(&d, &[], "echo json_encode([getenv(), getenv('TOKEN')]);"), "[[],false]");
-    assert_eq!(out(&d, &["--allow-env=TOKEN"], "echo json_encode(getenv());"), r#"{"TOKEN":"t0k3n"}"#);
+    // Before 7.1, getenv() does not give all of them.
+    let (ini, all) = ("--ini=variables_order=EGPCS", "$all = PHP_VERSION_ID < 70100 ? $_ENV : getenv();");
+    assert_eq!(out(&d, &[ini], &format!("{all} echo json_encode(array($all, $_ENV, getenv('TOKEN')));")), "[[],[],false]");
+    assert_eq!(out(&d, &[ini, "--allow-env=TOKEN"], &format!("{all} echo json_encode($all);")), r#"{"TOKEN":"t0k3n"}"#);
 }
 
 #[test]
@@ -96,8 +98,8 @@ fn runaway_scripts_end() {
     }
     // Security fixes for old versions make them end at once.
     let old = out(&d, &[], "echo PHP_VERSION_ID;").parse::<u32>().unwrap() < 80200;
-    assert_eq!(run(&d, &[], "$a = []; while (true) $a[] = str_repeat('x', 1 << 20);").status.code(), Some(if old { 1 } else { 255 }));
-    let o = run(&d, &["--memory=200"], "ini_set('memory_limit', -1); $a = []; while (true) $a[] = str_repeat('x', 1 << 20);");
+    assert_eq!(run(&d, &[], "$a = array(); while (true) $a[] = str_repeat('x', 1 << 20);").status.code(), Some(if old { 1 } else { 255 }));
+    let o = run(&d, &["--memory=200"], "ini_set('memory_limit', -1); $a = array(); while (true) $a[] = str_repeat('x', 1 << 20);");
     assert!(!o.status.success());
 }
 
@@ -105,12 +107,13 @@ fn runaway_scripts_end() {
 fn php_still_works() {
     let d = Dir::new();
     let r = out(&d, &[], "try { throw new Exception('e'); } catch (Exception $e) { echo $e->getMessage(); }
+        if (PHP_VERSION_ID < 50600) mb_internal_encoding('UTF-8'); // the default since
         echo PHP_INT_MAX, ' ', mb_strtoupper('ώ'), preg_replace('/b+/', 'x', 'abbc'), json_encode(1.5), ' ';
         if (PHP_VERSION_ID < 80100) die('no fibers');
-        try { (new Fiber(fn() => 1))->start(); } catch (Error $e) { echo $e->getMessage(); }");
+        try { $f = new Fiber('time'); $f->start(); } catch (Error $e) { echo $e->getMessage(); }");
     let fibers = r.strip_prefix("e9223372036854775807 Ώaxc1.5 ").unwrap_or_else(|| panic!("{r}"));
     assert!(["no fibers", "Fibers are not supported by this phox build"].contains(&fibers));
-    let o = run(&d, &[], "register_shutdown_function(fn() => print('bye')); nope();");
+    let o = run(&d, &[], "register_shutdown_function(function () { print('bye'); }); nope();");
     assert!(String::from_utf8_lossy(&o.stdout).ends_with("bye") && o.status.code() == Some(255));
 }
 
@@ -119,12 +122,21 @@ fn requests_share_nothing() {
     let d = Dir::new();
     let s = Server::new(&d, &["--allow-tmp", "--timeout=1"], r#"
         class C { static $n = 0; }
-        switch ($_SERVER['PATH_INFO'] ?? strtok($_SERVER['REQUEST_URI'], '?')) {
+        function session() { // with an id that PHP made up
+            if (function_exists('session_create_id')) return session_create_id();
+            session_start();
+            return session_id();
+        }
+        function bytes() {
+            if (PHP_VERSION_ID >= 80200) { $r = new Random\Randomizer; return bin2hex($r->getBytes(8)); }
+            return function_exists('random_bytes') ? bin2hex(random_bytes(8)) : str_shuffle('0123456789abcdefghijklmnopqrstuvwxyz');
+        }
+        switch (isset($_SERVER['PATH_INFO']) ? $_SERVER['PATH_INFO'] : strtok($_SERVER['REQUEST_URI'], '?')) {
             case '/n': echo ++C::$n, ini_get('precision'), count(scandir('/tmp')), var_export(getenv('HTTP_PROXY'), true); ini_set('precision', 3); touch('/tmp/x'); putenv('HTTP_PROXY=x'); break;
-            case '/r': echo json_encode([random_int(0, PHP_INT_MAX), mt_rand(), mt_rand(), lcg_value(), uniqid('', true), session_create_id(),
-                bin2hex(PHP_VERSION_ID < 80200 ? random_bytes(8) : (new Random\Randomizer)->getBytes(8))]); break;
-            case '/hits': echo opcache_get_status()['opcache_statistics']['hits']; break;
-            case '/stack': $a = []; for ($i = 0; $i < 200000; $i++) $a = [$a]; serialize($a);
+            case '/r': echo json_encode(array(function_exists('random_int') ? random_int(0, PHP_INT_MAX) : rand(), mt_rand(), mt_rand(),
+                lcg_value(), uniqid('', true), session(), bytes())); break;
+            case '/hits': $s = opcache_get_status(); echo $s['opcache_statistics']['hits']; break;
+            case '/stack': $a = array(); for ($i = 0; $i < 200000; $i++) $a = array($a); serialize($a);
             case '/loop': while (true);
         }"#);
     for _ in 0..5 {
@@ -147,6 +159,6 @@ fn requests_share_nothing() {
 #[test]
 fn log_lines_cannot_be_forged() {
     let d = Dir::new();
-    let r = out(&d, &["--ini=log_errors=1"], r#"error_log("a\n[php] fake \e[31m");"#);
+    let r = out(&d, &["--ini=log_errors=1"], r#"error_log("a\n[php] fake \x1b[31m");"#);
     assert_eq!(r, "[php] a\\n[php] fake \\u{1b}[31m\n");
 }
