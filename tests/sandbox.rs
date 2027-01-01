@@ -118,6 +118,19 @@ fn php_still_works() {
     assert!(String::from_utf8_lossy(&o.stdout).ends_with("bye") && o.status.code() == Some(255));
 }
 
+/// Addresses have 32 bits in a box, and PHP asks in many places how wide its integers may be.
+#[test]
+fn integers_have_64_bits() {
+    let d = Dir::new();
+    let r = out(&d, &["--ini=date.timezone=UTC"], "$big = 5000000000;
+        echo json_encode(array($big * 2, -$big, abs(-$big), $big * $big === 2.5e19, $big % 3000000000, 1 << 40, (int) '5000000000', (int) 5e9,
+            array_sum(array($big, 1)), max(1, $big), hexdec('1ffffffff'), -PHP_INT_MAX - 1 === ~PHP_INT_MAX, is_float(PHP_INT_MAX + 1),
+            strtotime('2100-01-01 UTC'), gmdate('Y B', 4102448400), sprintf('%d %x', $big, $big),
+            number_format(15151, -2) === number_format(15151.0, -2), ini_set('memory_limit', '4G') !== false, strlen(str_repeat('x', 5000000))));");
+    assert_eq!(r, "[10000000000,-5000000000,5000000000,true,2000000000,1099511627776,5000000000,5000000000,\
+        5000000001,5000000000,8589934591,true,true,4102444800,\"2100 083\",\"5000000000 12a05f200\",true,true,5000000]");
+}
+
 #[test]
 fn requests_share_nothing() {
     let d = Dir::new();
