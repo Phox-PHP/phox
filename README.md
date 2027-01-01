@@ -10,15 +10,14 @@ This is an early experiment. It is not ready to protect anything.
 ## Try it
 
 ```sh
-# For x86-64 Linux. PHP and curl come from Phox-PHP/components, next to this repository.
-(cd ../components && toolchain/fetch.sh && curl/build.sh && php/build.sh 8.5)
-../components/box.sh 8.5 .build/box
+# For x86-64 Linux, with Rust, curl and jq
+./box.sh 8.5                                                      # downloads PHP
 rules/build.sh                                                    # only for --rules
 cargo build --release
 
 target/release/phox run examples/probe.php                        # tries to get out
 target/release/phox serve --app examples/site --warmup /          # http://127.0.0.1:8080
-cargo test --release                                              # attacks the box
+./test.sh                                                         # attacks the box
 ```
 
 | Grant | Effect |
@@ -62,7 +61,7 @@ can stay in the snapshot. Only warm up with pages that anyone may see.
 - `src/database.rs`: the database grants and the connections that outlive a request.
   `src/mysql.rs`: the client side of MySQL's protocol. Neither has any `unsafe`.
 - `wit/phox.wit`: the interface to PHP. `wit/tls/tls.wit`: the one to curl. The other side of both,
-  and the changes to PHP itself, are in [components](https://github.com/Phox-PHP/components).
+  and the changes to PHP itself, are in [components][components].
 - `vendor/wasmtime-wizer/`: Wizer 52.0.1, which takes the snapshot, with one line changed. It
   cannot snapshot a box made of parts otherwise ([#15831][15831]).
 
@@ -84,13 +83,9 @@ broken deploy, the old one stays, and phox tries again later.
 
 ## The parts
 
-PHP, curl and the C library are files of their own in `.build/box`. phox joins them when it
-starts, so each can be replaced without building the others again:
-
-```sh
-# after importing another version of curl in ../components
-(cd ../components && curl/build.sh) && ../components/box.sh 8.5 .build/box
-```
+PHP, curl and the C library are files of their own in `.build/box`, and phox joins them when it
+starts. So each can be replaced alone. They come from [components][components], and `./box.sh` gets
+the latest release.
 
 - The same PHP file passed the same tests with curl 8.20.0 and 8.24.0. PHP 8.4 and 8.5 accept
   any curl from 7.61.0 on, 8.0 to 8.3 from 7.29.0.
@@ -105,7 +100,7 @@ It is the real libcurl with PHP's own extension, so options behave as documented
 further than `--allow-net` and `--allow-read` let it, whatever the protocol.
 
 **phox does the TLS**, with [rustls](https://github.com/rustls/rustls). curl sends plain text, and
-phox encrypts it on its way out of the box (`curl/glue/phox.c` in `../components`). So:
+phox encrypts it on its way out of the box (`curl/glue/phox.c` in [components][components]). So:
 
 - phox checks certificates. `CURLOPT_SSL_VERIFYPEER => false` is an error and not a hole, unless
   the operator agrees with `--allow-insecure-tls`.
@@ -218,5 +213,6 @@ The tests that attack a database need a server of their own: see `tests/database
 [BACKLOG.md](BACKLOG.md) has ideas for what comes next.
 
 [15395]: https://github.com/bytecodealliance/wasmtime/issues/15395
+[components]: https://github.com/Phox-PHP/components
 [polkit]: https://www.freedesktop.org/software/polkit/docs/latest/polkit.8.html
 [15831]: https://github.com/bytecodealliance/wasmtime/issues/15831
