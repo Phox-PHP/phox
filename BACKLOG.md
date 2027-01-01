@@ -30,11 +30,21 @@ plugins from the admin page needs more than that, and there is no answer to that
 
 - **PHP files that are new** since the warm-up are compiled for each request, and a new snapshot
   only has them if a `--warmup` page uses them. The warm-up could follow what visitors ask for.
+- **A file that a request writes and then includes** still runs as it is in the snapshot, as phox only
+  looks for changes before a request. So after a change to a Blade view in Laravel, the first visitor
+  gets the old page. PHP would have to forget a compiled file when it writes, renames or deletes it.
 - **Deploys that switch a symbolic link** are not noticed, as the old files stay as they are.
 - **Large sites.** Each request looks at every file in the snapshot. inotify
   would tell phox instead, though not on every file system.
 - **Cheaper snapshots.** The compiler starts from scratch each time, though only the data is
   new and the code is the same. Wasmtime can cache compiled functions.
+
+## Files
+
+- **Paths with `..` in them** that lead from a readable directory into a writable one below it, such as
+  `app/public/../storage/x`. `fopen()` can write there, but `touch()`, `mkdir()`, `rename()` and
+  `unlink()` cannot. libc picks the grant before it resolves the `..`.
+- **`flock()` and `chmod()`** always fail. Laravel's file storage uses both, unless told otherwise.
 
 ## Sizes over 4 GB
 
