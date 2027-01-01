@@ -56,4 +56,3 @@ plugins from the admin page needs more than that, and there is no answer to that
 
 - Cloning a box made of parts takes 200 µs, and a box in one file 26 µs. Most likely that is
   the table of function pointers, which Wasmtime has to fill in each time.
-- [weval](https://github.com/bytecodealliance/weval) could compile PHP's bytecode ahead of time.

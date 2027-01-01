@@ -278,28 +278,6 @@ to 445 MiB, most of it after the first few.
 - **Extensions.** There is ctype, fileinfo, filter, json, mbstring, opcache, pcre, random,
   session, spl, tokenizer, curl and PDO for MySQL. There is no mysqli, other database, openssl,
   zlib, dom, gd or intl.
-- **No TLS to the database**, and no `https://` outside of curl, such as in `file_get_contents()`.
-  Use a database on the same machine or a network you trust.
-- **A site that is allowed can pass things on.** If PHP may write to `https://api.github.com`, so may
-  whoever broke into the app. Rules can narrow that down, but not end it.
-- **A database user with many rights can still do harm**, such as changing settings of the
-  whole server or reading other connections' queries in `performance_schema`. Give each app
-  a user of its own that can use its own tables and nothing else.
-- Killing a query takes a second connection to the same server. Behind a load balancer it may
-  reach another one.
-- **Fibers** throw an error. WebAssembly cannot switch stacks yet.
-- **A timeout is a hard stop.** Shutdown functions and destructors do not run.
-- **A granted name can point anywhere**, also at `127.0.0.1` or a cloud's metadata address, unless
-  it was granted with a `*`. Only grant names whose DNS you trust.
-- **Code that PHP can write gets into the snapshot**, if a warm-up page includes it. Whoever can
-  change such a file controls the app's requests anyway, and every snapshot starts from a new
-  PHP. But restart phox after you clean up a hacked site.
-- **No quota** on what is written to `/tmp` or to a granted directory.
-- `size_t` has 32 bits here. PHP is not tested much that way, and a bug could corrupt a
-  request's own memory. It stays inside the box.
-- An app's own holes are still there. SQL injection works as well as ever on a database that
-  the app may use.
-- You trust Wasmtime and its compiler instead of PHP. It is much smaller, but it has had bugs.
 
 [BACKLOG.md](BACKLOG.md) has ideas for what comes next.
 
