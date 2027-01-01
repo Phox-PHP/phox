@@ -70,6 +70,8 @@ impl Rules {
             .init_func("seal")
             .keep_init_func(true)
             .run(&mut store, &wasm, async |store, module| {
+                // Only now, as Wizer has just compiled the engine, and that can take longer.
+                store.set_epoch_deadline(ticks(TIME_TO_LOAD));
                 let instance = linker.instantiate_async(&mut *store, module).await?;
                 let error = call(&mut *store, &instance, "load", &rules_text)?;
                 if !error.is_empty() {
@@ -121,8 +123,12 @@ fn print_log(reply: &Value) {
 fn store(engine: &Engine, time: Duration) -> Store<StoreLimits> {
     let mut store = Store::new(engine, StoreLimitsBuilder::new().memory_size(MEMORY).build());
     store.limiter(|limits| limits);
-    store.set_epoch_deadline((time.as_millis() / TICK.as_millis()) as u64 + 1);
+    store.set_epoch_deadline(ticks(time));
     store
+}
+
+fn ticks(time: Duration) -> u64 {
+    (time.as_millis() / TICK.as_millis()) as u64 + 1
 }
 
 /// Call one of the functions in rules/src/lib.rs that take bytes and return bytes.
