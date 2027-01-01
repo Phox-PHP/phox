@@ -1,4 +1,4 @@
-//! Attack the box from the inside, through the real binary. Needs the parts in .build/box.
+//! Attack the box from the inside, through the real binary. Needs a box, see box.sh.
 
 use std::io::Write;
 use std::net::TcpListener;

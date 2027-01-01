@@ -88,7 +88,8 @@ fn requests_do_not_share_random_numbers() {
 #[test]
 fn parts_that_do_not_belong_together_are_refused() {
     let d = Dir::new();
-    let parts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".build/box");
+    let default = || concat!(env!("CARGO_MANIFEST_DIR"), "/.build/box").into();
+    let parts = std::path::PathBuf::from(std::env::var_os("PHOX_BOX").unwrap_or_else(default));
     let copy = d.0.join("box");
     std::fs::create_dir(&copy).unwrap();
     for part in parts.read_dir().unwrap() {
