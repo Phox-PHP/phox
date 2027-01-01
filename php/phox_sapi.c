@@ -14,9 +14,9 @@
 #include "zend_stream.h"
 #include <wasi/libc-environ.h>
 #include <wasi/libc.h>
+#include <wasi/wasip2.h>
 #include "bindings/php.h"
-
-extern void __wasm_call_ctors(void);
+#include "bindings/resume.h"
 
 static php_request_t *current;
 static size_t body_read;
@@ -154,11 +154,30 @@ static sapi_module_struct phox_module = {
 
 /* ---- calls the host makes ---- */
 
+/* libc asks the host for "the network" once and keeps the handle forever. A clone of the
+ * snapshot starts without any handles, so it has to get one with the same number, before
+ * anything else asks for a handle. */
+extern network_borrow_network_t __wasi_sockets_utils__borrow_network(void);
+static int32_t network;
+static bool resumed = true;
+
+static void phox_resume(void)
+{
+	int32_t handle;
+	do {
+		handle = wasi_sockets_instance_network_instance_network().__handle;
+	} while (handle < network);
+	if (handle != network) {
+		abort();
+	}
+	resumed = true;
+}
+
 void exports_php_init(void)
 {
 	php_string_t ini;
 
-	__wasm_call_ctors();
+	network = __wasi_sockets_utils__borrow_network().__handle;
 	phox_php_host_ini(&ini);
 
 	zend_signal_startup();
@@ -176,6 +195,9 @@ void exports_php_init(void)
 void exports_php_handle(php_request_t *req, php_response_t *ret)
 {
 	const phox_php_types_field_t *type;
+	if (!resumed) {
+		phox_resume();
+	}
 	char *method = bytes_dup(req->method.ptr, req->method.len);
 	char *uri = bytes_dup(req->uri.ptr, req->uri.len);
 	char *query = bytes_dup(req->query.ptr, req->query.len);
@@ -238,4 +260,5 @@ void exports_php_seal(void)
 	__wasilibc_reset_preopens();
 	/* The environment is empty until now. Real requests read their own. */
 	__wasilibc_deinitialize_environ();
+	resumed = false;
 }

@@ -1310,9 +1310,11 @@ dependencies = [
  "sha1",
  "sha2 0.11.3",
  "tokio",
+ "wasmparser",
  "wasmtime",
  "wasmtime-wasi",
  "wasmtime-wizer",
+ "wit-component",
 ]
 
 [[package]]
@@ -2405,8 +2407,6 @@ dependencies = [
 [[package]]
 name = "wasmtime-wizer"
 version = "52.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d47bd563700b95d5faab00b8f6ed7b52d30076f3f52db74cff88f747bbb3973a"
 dependencies = [
  "log",
  "rayon",

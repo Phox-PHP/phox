@@ -9,6 +9,8 @@ description = "Experiment: PHP in a Wasmtime sandbox, with permissions"
 wasmtime = { version = "52.0.1", features = ["component-model", "async", "pooling-allocator", "gc"] }
 wasmtime-wasi = "52.0.1"
 wasmtime-wizer = { version = "52.0.1", features = ["component-model", "wasmtime"] }
+wit-component = "0.264.0"
+wasmparser = "0.264.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "net", "time", "sync", "signal"] }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -22,3 +24,8 @@ rand = "0.10"
 
 [profile.release]
 debug = 1
+
+# Wizer 52.0.1 with one change, so that it can snapshot a box made of several parts. Drop it
+# when a release has a fix for https://github.com/bytecodealliance/wasmtime/issues/15831
+[patch.crates-io]
+wasmtime-wizer = { path = "vendor/wasmtime-wizer" }

@@ -1,5 +1,6 @@
 mod database;
 mod mysql;
+mod parts;
 mod policy;
 mod sandbox;
 mod web;
@@ -19,9 +20,9 @@ use sandbox::{Mode, Request, Sandbox, TimedOut};
 /// PHP in a box: a script can only touch what you grant it.
 #[derive(Parser)]
 struct Cli {
-    /// The PHP component that php/link.sh builds.
-    #[arg(long, global = true, default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/.build/php.wasm"))]
-    wasm: PathBuf,
+    /// The directory with the parts of the box: PHP, curl and the C library.
+    #[arg(long = "box", value_name = "DIR", global = true, default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/.build/box"))]
+    parts: PathBuf,
     #[command(subcommand)]
     command: Command,
 }
@@ -100,7 +101,7 @@ impl Site {
         self.grants.allow_read.push(app);
         let warmup: Vec<Request> = self.warmup.iter().map(|u| web::get(&docroot, u)).collect::<Result<_>>()?;
         let ini = ini(&self.grants, "");
-        let sandbox = Sandbox::new(&cli_wasm(), self.grants.clone(), ini, &warmup, self.mode, None).await?;
+        let sandbox = Sandbox::new(&cli_parts(), self.grants.clone(), ini, &warmup, self.mode, None).await?;
         eprintln!(
             "phox: ready ({:?}, snapshot {:.2?}, compile {:.2?})",
             self.mode, sandbox.built.snapshot, sandbox.built.compile
@@ -109,8 +110,8 @@ impl Site {
     }
 }
 
-fn cli_wasm() -> PathBuf {
-    Cli::parse().wasm
+fn cli_parts() -> PathBuf {
+    Cli::parse().parts
 }
 
 #[tokio::main]
@@ -130,9 +131,9 @@ async fn real_main() -> Result<ExitCode> {
             let script = script.canonicalize().with_context(|| format!("cannot open {}", script.display()))?;
             grants.allow_read.push(script.parent().unwrap().to_owned());
             let ini = ini(&grants, "display_errors=1\nlog_errors=0\nopcache.enable=0\nimplicit_flush=1");
-            let wasm = cli_wasm();
-            let cache = wasm.with_file_name("cache");
-            let sandbox = Sandbox::new(&wasm, grants.clone(), ini, &[], Mode::Clone, Some(&cache)).await?;
+            let parts = cli_parts();
+            let cache = parts.with_file_name("cache");
+            let sandbox = Sandbox::new(&parts, grants.clone(), ini, &[], Mode::Clone, Some(&cache)).await?;
             let request = web::request("GET", "/", "", &script, "/".as_ref()); // PHP_SELF is the full path
             let result = sandbox.instance().await?.handle(&request, grants.timeout()).await;
             sandbox.close().await;

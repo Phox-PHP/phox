@@ -19,6 +19,7 @@ use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wizer::Wizer;
 
 use crate::database::Databases;
+use crate::parts;
 use crate::policy::{Dns, Grants, HasDns, NetPolicy};
 
 mod bindings {
@@ -265,12 +266,12 @@ fn linker(engine: &Engine) -> Result<Linker<State>> {
 }
 
 impl Sandbox {
-    /// Start PHP, let it serve `warmup`, and freeze it there.
+    /// Join the parts of the box, start PHP, let it serve `warmup`, and freeze it there.
     ///
     /// With `cache`, for a single run, the compiled result is kept in that directory. It must
     /// depend on nothing but the arguments, so not on a warm-up that ran an app.
     pub async fn new(
-        wasm: &Path,
+        parts: &Path,
         grants: Grants,
         ini: String,
         warmup: &[Request],
@@ -280,12 +281,12 @@ impl Sandbox {
         let databases = Arc::new(Databases::new(&grants)?);
         let engine = engine(&grants, cache.is_none())?;
         let linker = linker(&engine)?;
-        let bytes = std::fs::read(wasm).with_context(|| format!("cannot read {}", wasm.display()))?;
+        let parts = parts::read(parts)?;
         let mut built = BuildTimes::default();
 
         let cached = cache.map(|dir| {
             let mut h = std::hash::DefaultHasher::new();
-            (&bytes, &ini, mode as u8).hash(&mut h);
+            (&parts, &ini, mode as u8).hash(&mut h);
             engine.precompile_compatibility_hash().hash(&mut h);
             dir.join(format!("{:016x}.cwasm", h.finish()))
         });
@@ -297,6 +298,7 @@ impl Sandbox {
             return Ok(Self { pre, engine, snapshotted: mode == Mode::Clone, interactive: cache.is_some(), grants, ini, databases, built });
         }
 
+        let bytes = parts::join(&parts)?;
         let start = Instant::now();
         let bytes = if mode == Mode::Clone {
             let mut store = store(&engine, &grants, &ini, &databases, false, false, None)?;

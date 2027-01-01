@@ -1,4 +1,4 @@
-//! Attack the box from the inside, through the real binary. Needs .build/php.wasm.
+//! Attack the box from the inside, through the real binary. Needs the parts in .build/box.
 
 use std::io::Write;
 use std::net::TcpListener;
@@ -29,6 +29,8 @@ fn a_write_grant_covers_its_directory_only() {
         "echo @file_put_contents('{rw}/a', 'abc'), var_export(@file_put_contents('{rw}/../b', 'x'), true), var_export(@file_put_contents(__DIR__.'/c', 'x'), true);"));
     assert_eq!(r, "3falsefalse");
     assert_eq!(std::fs::read_to_string(d.path("rw/a")).unwrap(), "abc");
+    // The script's own directory can be read anyway. That must not undo a grant around it.
+    assert_eq!(out(&d, &["--allow-write", &d.path("")], "echo file_put_contents(__DIR__.'/c', 'x');"), "1");
 }
 
 #[test]
@@ -55,9 +57,18 @@ fn connections_need_a_grant_for_that_host_and_port() {
     assert_eq!(out(&d, &[&grant(format!("127.0.0.1:{port}"))], &php("127.0.0.1")), "hi");
     assert_eq!(out(&d, &[&grant(format!("127.0.0.1:{}", port ^ 1))], &php("127.0.0.1")), "no");
     assert_eq!(out(&d, &[&grant(format!("localhost:{port}"))], &php("localhost")), "hi");
-    // The name was granted, not everything that happens to share its address.
-    assert_eq!(out(&d, &[&grant(format!("localhost:{port}"))], &php("127.0.0.1")), "no");
     assert_eq!(out(&d, &["--allow-net=127.0.0.1"], "echo @stream_socket_server('tcp://127.0.0.1:0') ? 'listening' : 'no', @stream_socket_client('udp://127.0.0.1:53') ? 'udp' : 'no';"), "nono");
+}
+
+#[test]
+fn a_warmup_that_tried_the_network_does_no_harm() {
+    let d = Dir::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let s = Server::new(&d, &["--allow-net=localhost"], &format!(
+        "file_put_contents('php://stderr', 'x'); echo @fsockopen('localhost', {port}) ? 'connected' : 'no';"
+    ));
+    assert_eq!(s.body("/"), "connected");
 }
 
 #[test]

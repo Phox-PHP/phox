@@ -1,7 +1,7 @@
 //! What PHP may touch. Nothing, unless it is granted here.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -66,6 +66,7 @@ impl Grants {
     }
 
     /// The directories to open, as (path, writable). A path is the same inside and outside.
+    /// Grants add up. Reading a directory does not take away from writing one around it.
     pub fn dirs(&self) -> Result<Vec<(PathBuf, bool)>> {
         let mut dirs: Vec<(PathBuf, bool)> = Vec::new();
         for (list, write) in [(&self.allow_read, false), (&self.allow_write, true)] {
@@ -77,6 +78,8 @@ impl Grants {
                 }
             }
         }
+        let writable: Vec<PathBuf> = dirs.iter().filter(|(_, write)| *write).map(|(d, _)| d.clone()).collect();
+        dirs.retain(|(d, write)| *write || !writable.iter().any(|w| d.starts_with(w)));
         Ok(dirs)
     }
 }
@@ -152,7 +155,12 @@ pub struct NetPolicy {
 
 impl NetPolicy {
     pub fn new(grants: &[NetGrant]) -> Self {
-        Self { grants: grants.to_vec(), resolved: Mutex::default() }
+        let policy = Self { grants: grants.to_vec(), resolved: Mutex::default() };
+        // This name has a fixed meaning (RFC 6761), and curl does not ask anyone for it.
+        let ports = policy.ports_of("localhost");
+        policy.learn(Ipv4Addr::LOCALHOST.into(), &ports);
+        policy.learn(Ipv6Addr::LOCALHOST.into(), &ports);
+        policy
     }
 
     /// The ports granted for a name. Empty if the name is not granted.
@@ -297,6 +305,14 @@ mod tests {
         assert!(connect(&p, "10.1.1.1:5432"));
         assert!(!connect(&p, "10.1.1.1:22"));
         assert!(p.ports_of("db.internal.evil.com").is_empty());
+        assert!(!connect(&p, "127.0.0.1:5432"));
+    }
+
+    #[test]
+    fn localhost_is_always_this_machine() {
+        let p = policy(&["localhost:80"]);
+        assert!(connect(&p, "127.0.0.1:80") && connect(&p, "[::1]:80"));
+        assert!(!connect(&p, "127.0.0.1:81"));
     }
 
     #[test]

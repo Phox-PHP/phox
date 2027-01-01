@@ -10,7 +10,8 @@ This is an experiment to find out if the idea holds. It is not ready to protect 
 ## Try it
 
 ```sh
-php/fetch.sh && php/configure.sh && php/build.sh && php/link.sh   # x86-64 Linux, a few minutes
+# x86-64 Linux, a few minutes
+php/fetch.sh && php/curl.sh && php/configure.sh && php/build.sh && php/link.sh
 cargo build --release
 
 target/release/phox run examples/probe.php                        # tries to get out
@@ -29,9 +30,12 @@ cargo test --release                                              # attacks the 
 | `--db-connections N` | the most connections to each database, 16 by default |
 | `--memory MIB`, `--timeout SECONDS` | hard limits that PHP cannot raise |
 
+Grants add up. `--box DIR` uses the parts of another box, see [The parts](#the-parts).
+
 ## How it works
 
-1. phox starts PHP once and lets it answer the `--warmup` requests, so that opcache is full.
+1. phox joins the parts of the box, starts PHP once and lets it answer the `--warmup` requests,
+   so that opcache is full.
 2. It freezes PHP's whole memory at that point and compiles it into a new module.
 3. Every request gets a copy-on-write clone of that memory, and the clone is thrown away.
 
@@ -41,12 +45,44 @@ secrets never get into the snapshot. Databases do work during the warm-up, so wh
 can stay in the snapshot. Only warm up with pages that anyone may see.
 
 - `src/policy.rs`: the grants. A name is only sent to a DNS server if it was granted.
+- `src/parts.rs`: joins the parts of the box.
 - `src/sandbox.rs`: the engine, the snapshot, the clones and the limits.
 - `src/database.rs`: the database grants and the connections that outlive a request.
   `src/mysql.rs`: the client side of MySQL's protocol. Neither has any `unsafe`.
 - `php/pdo_mysql.c`: the PDO driver, which only passes queries and rows on.
 - `php/phox_sapi.c`: how PHP and the host talk. `wit/phox.wit` is the interface.
 - `php/patches/`: the changes to PHP itself. `php/compat/`: Unix calls that WASI lacks.
+- `vendor/wasmtime-wizer/`: Wizer 52.0.1, which takes the snapshot, with one line changed. It
+  cannot snapshot a box made of parts otherwise ([#15831][15831]).
+
+## The parts
+
+PHP, curl and the C library are files of their own in `.build/box`. phox joins them when it
+starts, which takes 50 ms, so each can be replaced without building the others again:
+
+```sh
+# after changing CURL_VERSION and CURL_SHA256 in php/env.sh
+php/fetch.sh && php/curl.sh      # 20 seconds, and phox uses it from its next start
+```
+
+- The same PHP file passed the same tests with curl 8.20.0 and 8.24.0. PHP 8.4 and 8.5 accept
+  any curl from 7.61.0 on, 8.0 to 8.3 from 7.29.0.
+- All parts must come from the same version of wasi-sdk. phox compares what the compiler wrote
+  into each file, and refuses to start if they differ.
+- The parts share one memory. This keeps updates apart, not bugs: a hole in curl is a hole in
+  the whole box, though not in what surrounds it.
+
+## curl
+
+It is the real libcurl with PHP's own extension, so options behave as documented. It gets no
+further than `--allow-net` and `--allow-read` let it, whatever the protocol.
+
+There is no TLS yet, so no `https://`. HTTP/2, compression, Unix sockets and `CURLOPT_TIMEOUT`
+for name lookups are missing too.
+
+PHP 8.5.14's own tests for curl, built without TLS: 162 pass in native PHP and 151 in phox. The
+others need something that the box lacks (processes, `/dev/null`, the constant `STDOUT`, TLS,
+Unix sockets), or expect lines on stderr in another order.
 
 ## Databases
 
@@ -86,47 +122,57 @@ The tests that attack a database need a server of their own: see `tests/database
 
 ## Measurements
 
-Ryzen 7 5700X, Linux 7.3.9, against native PHP 8.5.14 on the same machine. Medians.
+Ryzen 7 5700X, Linux 7.3.9, against native PHP 8.5.14 on the same machine. Medians. The machine
+had other work to do, so differences of a few percent mean nothing.
 
 A Symfony 7.4 page (router, container, Twig, 200 table rows), without HTTP:
 
 | | ms |
 |---|---|
 | start PHP for each request | 113 |
-| clone the snapshot | 4.7 |
-| clone the snapshot, Wasmtime with a fix for [#15395][15395] | 3.0 to 3.2 |
-| reuse one instance, without isolation between requests | 2.8 |
+| clone the snapshot | 4.8 |
+| clone the snapshot, Wasmtime with a fix for [#15395][15395] | 3.4 to 3.6 |
+| reuse one instance, without isolation between requests | 2.9 |
 
 The same page over HTTP (`ab`, native is `php -S` with opcache and 16 workers), requests/s:
 
 | connections | native | phox | phox, Wasmtime with the fix |
 |---|---|---|---|
-| 1 | 684 | 180 | 260 |
-| 16 | 5846 | 1085 | 1815 |
+| 1 | 674 | 185 | 265 |
+| 16 | 6058 | 1032 | 1836 |
 
 Pure computation, ms:
 
 | | native | phox | |
 |---|---|---|---|
-| function calls | 32 | 125 | 3.9x |
-| floating point loop | 83 | 223 | 2.7x |
-| strings and arrays | 69 | 114 | 1.7x |
-| regular expressions | 2.4 | 32 | 13x (2.1x without PCRE's JIT) |
+| function calls | 33 | 154 | 4.7x |
+| floating point loop | 83 | 280 | 3.4x |
+| strings and arrays | 65 | 121 | 1.9x |
+| regular expressions | 2.4 | 33 | 14x (2.1x without PCRE's JIT) |
+
+What the parts cost, against the same PHP in one file without curl:
+
+| | one file | parts |
+|---|---|---|
+| clone the snapshot, µs | 26 | 200 |
+| the Symfony page, ms | 4.6 | 4.8 |
+| function calls, ms | 131 | 154 |
+| floating point loop, ms | 231 | 280 |
+| memory of `phox serve`, MiB, idle / 16 busy connections | 280 / 1090 | 370 / 1250 |
 
 A MySQL on the same machine, µs:
 
 | | native | native, persistent | phox |
 |---|---|---|---|
-| connect | 455 | 109 | 32 |
-| 50 prepared queries of one row | 4377 | 4503 | 4851 |
-| fetch 10,000 rows of 6 columns | 7748 | 7746 | 10648 |
-| quote 1000 strings | 72 | 76 | 462 |
+| connect | 394 | 84 | 35 |
+| 50 prepared queries of one row | 4034 | 4029 | 4907 |
+| fetch 10,000 rows of 6 columns | 6968 | 6660 | 11237 |
+| quote 1000 strings | 71 | 69 | 483 |
 
-A page that connects and reads one row takes 0.83 ms in phox, and one without a database 0.49.
-With 16 at a time that is 3249 and 3791 requests/s. Cleaning happens after the response.
+A page that connects and reads one row takes 0.98 ms in phox, and one without a database 0.65.
+With 16 at a time that is 2814 and 3209 requests/s. Cleaning happens after the response.
 
-`phox run` on a hello world takes 19 ms, `php` takes 12 ms. `phox serve` takes 285 MiB when
-idle, and about 800 MiB with 16 busy connections.
+`phox run` on a hello world takes 23 ms, `php` takes 12 ms.
 
 ## What is missing
 
@@ -136,9 +182,10 @@ idle, and about 800 MiB with 16 busy connections.
   back to the slow way. The fix discussed there is to drop `Categories::WRITTEN` from the
   filter in `reset_with_pagemap`.
 - **Extensions.** There is ctype, fileinfo, filter, json, mbstring, opcache, pcre, random,
-  session, spl, tokenizer and PDO for MySQL. There is no mysqli, other database, curl, openssl
-  (so no TLS), dom, gd or intl.
-- **No TLS to the database.** Use it on the same machine or a network you trust.
+  session, spl, tokenizer, curl and PDO for MySQL. There is no mysqli, other database, openssl,
+  zlib, dom, gd or intl.
+- **No TLS**, neither for curl nor to the database. Use them on the same machine or a network
+  you trust.
 - **A database user with many rights can still do harm**, such as changing settings of the
   whole server or reading other connections' queries in `performance_schema`. Give each app
   a user of its own that can use its own tables and nothing else.
@@ -156,3 +203,4 @@ idle, and about 800 MiB with 16 busy connections.
 - You trust Wasmtime and its compiler instead of PHP. It is much smaller, but it has had bugs.
 
 [15395]: https://github.com/bytecodealliance/wasmtime/issues/15395
+[15831]: https://github.com/bytecodealliance/wasmtime/issues/15831
