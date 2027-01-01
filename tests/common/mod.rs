@@ -27,10 +27,17 @@ impl Drop for Dir {
     }
 }
 
+/// The file holds the authorities to trust, if the test makes one. cargo sets the directory.
+fn phox(dir: &Dir) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_phox"));
+    command.env("TOKEN", "t0k3n").env("SSL_CERT_FILE", dir.path("authorities.pem")).env_remove("SSL_CERT_DIR");
+    command
+}
+
 pub fn run(dir: &Dir, args: &[&str], php: &str) -> Output {
     let script = dir.path("app/test.php");
     std::fs::write(&script, format!("<?php {php}")).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_phox")).arg("run").args(args).arg(script).env("TOKEN", "t0k3n").output().unwrap()
+    phox(dir).arg("run").args(args).arg(script).output().unwrap()
 }
 pub fn out(dir: &Dir, args: &[&str], php: &str) -> String {
     let o = run(dir, args, php);
@@ -42,10 +49,9 @@ pub struct Server(Child, String, Arc<Mutex<String>>);
 impl Server {
     pub fn new(dir: &Dir, args: &[&str], php: &str) -> Self {
         std::fs::write(dir.path("app/public/index.php"), format!("<?php {php}")).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_phox"))
+        let mut child = phox(dir)
             .args(["serve", "--listen", "127.0.0.1:0", "--warmup", "/", "--warmup", "/", "--app", &dir.path("app")])
             .args(args)
-            .env("TOKEN", "t0k3n")
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();

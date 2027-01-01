@@ -1,0 +1,19 @@
+# Built by build.sh for WebAssembly, and not part of phox itself.
+[workspace]
+
+[package]
+name = "phox-rules"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The box that the operator's rules run in"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+boa_engine = { version = "0.22", default-features = false, features = ["annex-b"] }
+getrandom = "0.4"
+
+[profile.release]
+panic = "abort"

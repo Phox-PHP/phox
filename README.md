@@ -12,6 +12,7 @@ This is an experiment to find out if the idea holds. It is not ready to protect 
 ```sh
 # x86-64 Linux, a few minutes
 php/fetch.sh && php/curl.sh && php/configure.sh && php/build.sh && php/link.sh
+rules/build.sh                                                    # only for --rules
 cargo build --release
 
 target/release/phox run examples/probe.php                        # tries to get out
@@ -24,7 +25,10 @@ cargo test --release                                              # attacks the 
 | `--allow-read DIR` | read a directory (`run` grants the script's own, `serve` the app's) |
 | `--allow-write DIR` | read and write a directory |
 | `--allow-tmp` | an empty `/tmp` for each request, deleted afterwards. Uploads need it |
-| `--allow-net HOST[:PORT]` | connect to a host over TCP |
+| `--allow-net HOST[:PORT]` | connect to a host over TCP, and say anything |
+| `--allow-net https://HOST[:PORT]` | only send HTTP requests to this site. `*.example.com` and `*` work too |
+| `--allow-insecure-tls HOST` | PHP may turn off the certificate check for this host |
+| `--rules FILE` | ask your JavaScript about connections and requests, see [Rules](#rules) |
 | `--allow-env NAME` | see an environment variable |
 | `--allow-db NAME=VARIABLE` | use a MySQL or MariaDB database, see below |
 | `--db-connections N` | the most connections to each database, 16 by default |
@@ -47,6 +51,9 @@ secrets never get into the snapshot. Databases do work during the warm-up, so wh
 can stay in the snapshot. Only warm up with pages that anyone may see.
 
 - `src/policy.rs`: the grants. A name is only sent to a DNS server if it was granted.
+- `src/net.rs`: the connections. `src/tls.rs`: encryption and certificates. `src/http.rs`: reads
+  the requests to a site, and refuses what two servers could understand differently.
+- `src/rules.rs`: asks your rules. `rules/` is the box they run in.
 - `src/parts.rs`: joins the parts of the box.
 - `src/changes.rs`: notices changed PHP files, and decides when to take a new snapshot.
 - `src/sandbox.rs`: the engine, the snapshot, the clones and the limits.
@@ -101,12 +108,73 @@ php/fetch.sh && php/curl.sh      # 20 seconds, and phox uses it from its next st
 It is the real libcurl with PHP's own extension, so options behave as documented. It gets no
 further than `--allow-net` and `--allow-read` let it, whatever the protocol.
 
-There is no TLS yet, so no `https://`. HTTP/2, compression, Unix sockets and `CURLOPT_TIMEOUT`
-for name lookups are missing too.
+**phox does the TLS**, with [rustls](https://github.com/rustls/rustls). curl sends plain text, and
+phox encrypts it on its way out of the box (`php/curl/phox.c`). So:
 
-PHP 8.5.14's own tests for curl, built without TLS: 162 pass in native PHP and 151 in phox. The
-others need something that the box lacks (processes, `/dev/null`, the constant `STDOUT`, TLS,
-Unix sockets), or expect lines on stderr in another order.
+- phox checks certificates. `CURLOPT_SSL_VERIFYPEER => false` is an error and not a hole, unless
+  the operator agrees with `--allow-insecure-tls`.
+- The session's keys never enter the box.
+- A certificate that an app brings works (`CURLOPT_CAINFO`), and so do client certificates,
+  pinned keys, ciphers, curves and lists of revoked certificates. Without `CURLOPT_CAINFO` the
+  system's authorities count, or the file in `SSL_CERT_FILE`.
+
+**With a grant for a site**, phox reads each request before it is encrypted, and only lets through
+what goes to that site. Many sites can share one address, for example at Cloudflare. With
+`--allow-net example.com:443` PHP could reach all of them, with `--allow-net https://example.com`
+only the one. A `*` never covers private addresses such as `127.0.0.1`, as anyone can have a DNS
+name that points there.
+
+If phox refuses a request, its log says why, and for HTTPS `curl_error()` does too.
+
+HTTP/2, compression, Unix sockets and `CURLOPT_TIMEOUT` for name lookups are missing. So are TLS
+1.0 and 1.1, client certificates in PKCS#12, HTTPS proxies, and WebSockets with a grant for a site.
+
+PHP 8.5.14's own tests for curl: 162 pass in native PHP without TLS and 151 in phox. The others
+need something that the box lacks (processes, `/dev/null`, the constant `STDOUT`, Unix sockets),
+or expect lines on stderr in another order.
+
+On this machine, a small HTTPS request on an open connection takes 0.14 ms (native 0.10), and
+large downloads reach 420 MB/s (native 960).
+
+## Rules
+
+Grants are a list. Rules are code, in the style of [polkit][polkit]:
+
+```js
+phox.addRule((action, subject) => {
+    if (action.id === "net.connect") return phox.Result.YES;
+    if (action.method === "GET" && action.path.startsWith("/v1/")) return phox.Result.YES;
+});
+```
+
+```sh
+target/release/phox serve --app examples/site --allow-net https://api.example.com --rules rules.js
+```
+
+The first rule that returns `YES` or `NO` decides. If none does, or one fails, or it takes more than
+250 ms, the answer is no. Rules cannot allow what was not granted. `phox.log()` writes to phox's log.
+[examples/rules.js](examples/rules.js) has more.
+
+| `action.id` | asked | has |
+|---|---|---|
+| `net.connect` | before PHP connects, and before the name is looked up if the grant has a port or is a site | `host`, `port` |
+| `http.request` | for each request to a granted site | `method`, `url`, `scheme`, `host`, `port`, `path`, `query`, `headers` |
+
+`subject` is the request that PHP works on: `script`, `uri`, `method` and `address`.
+
+- **Only grants for sites have `http.request`.** With `--allow-net HOST` phox does not know what is
+  said, so rules only see the connection.
+- Names of `headers` are in lower case. `path` is as PHP sent it, which can be `/%61dmin` for
+  `/admin`. So let rules allow what is good instead of forbidding what is bad. phox itself refuses
+  paths with `.` or `..` in them, encoded or not.
+- Databases have grants of their own, and rules are not asked about them.
+- Rules are read when phox starts.
+
+What rules look at was written by the box, so they do not run in phox itself. They run in
+[Boa](https://github.com/boa-dev/boa), a JavaScript engine in Rust, compiled to WebAssembly: a
+second box, which gets nothing but the question, the time and random numbers. Each decision starts
+with a fresh copy of it, so variables do not last. A decision takes 0.35 ms. phox takes 16 MiB
+more memory with rules, and about a second longer to start (`run` only the first time).
 
 ## Databases
 
@@ -209,8 +277,10 @@ to 445 MiB, most of it after the first few.
 - **Extensions.** There is ctype, fileinfo, filter, json, mbstring, opcache, pcre, random,
   session, spl, tokenizer, curl and PDO for MySQL. There is no mysqli, other database, openssl,
   zlib, dom, gd or intl.
-- **No TLS**, neither for curl nor to the database. Use them on the same machine or a network
-  you trust.
+- **No TLS to the database**, and no `https://` outside of curl, such as in `file_get_contents()`.
+  Use a database on the same machine or a network you trust.
+- **A site that is allowed can pass things on.** If PHP may write to `https://api.github.com`, so may
+  whoever broke into the app. Rules can narrow that down, but not end it.
 - **A database user with many rights can still do harm**, such as changing settings of the
   whole server or reading other connections' queries in `performance_schema`. Give each app
   a user of its own that can use its own tables and nothing else.
@@ -218,8 +288,8 @@ to 445 MiB, most of it after the first few.
   reach another one.
 - **Fibers** throw an error. WebAssembly cannot switch stacks yet.
 - **A timeout is a hard stop.** Shutdown functions and destructors do not run.
-- **A granted name can point anywhere**, also at `127.0.0.1` or a cloud's metadata address.
-  Only grant names whose DNS you trust.
+- **A granted name can point anywhere**, also at `127.0.0.1` or a cloud's metadata address, unless
+  it was granted with a `*`. Only grant names whose DNS you trust.
 - **Code that PHP can write gets into the snapshot**, if a warm-up page includes it. Whoever can
   change such a file controls the app's requests anyway, and every snapshot starts from a new
   PHP. But restart phox after you clean up a hacked site.
@@ -233,4 +303,5 @@ to 445 MiB, most of it after the first few.
 [BACKLOG.md](BACKLOG.md) has ideas for what comes next.
 
 [15395]: https://github.com/bytecodealliance/wasmtime/issues/15395
+[polkit]: https://www.freedesktop.org/software/polkit/docs/latest/polkit.8.html
 [15831]: https://github.com/bytecodealliance/wasmtime/issues/15831

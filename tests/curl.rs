@@ -40,6 +40,32 @@ fn curl_needs_a_grant_like_everything_else() {
 }
 
 #[test]
+fn curl_can_log_in_with_a_digest() {
+    let d = Dir::new();
+    for algorithm in ["MD5", "SHA-256"] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let (mut s, mut head) = (BufReader::new(s.unwrap()), String::new());
+                while s.read_line(&mut head).unwrap() > 2 {}
+                let status = if head.contains("Authorization: Digest") { "200 OK" } else { "401 Who?" };
+                let ask = format!("WWW-Authenticate: Digest realm=\"r\", nonce=\"n\", qop=\"auth\", algorithm={algorithm}");
+                write!(s.get_mut(), "HTTP/1.1 {status}\r\nConnection: close\r\n{ask}\r\nContent-Length: {}\r\n\r\n{head}", head.len()).unwrap();
+            }
+        });
+        let php = format!("
+            $c = curl_init('http://127.0.0.1:{port}/page');
+            curl_setopt_array($c, [CURLOPT_RETURNTRANSFER => true, CURLOPT_HTTPAUTH => CURLAUTH_DIGEST, CURLOPT_USERPWD => 'me:pw']);
+            preg_match_all('/(\\w+)=\"?([^\",]+)/', curl_exec($c), $m);
+            $v = array_combine($m[1], $m[2]);
+            $h = fn ($s) => hash(strtolower(strtr('{algorithm}', ['-' => ''])), $s);
+            echo $v['response'] === $h($h('me:r:pw') . \":n:$v[nc]:$v[cnonce]:auth:\" . $h('GET:/page')) ? 'right' : 'wrong';");
+        assert_eq!(out(&d, &[&format!("--allow-net=127.0.0.1:{port}")], &php), "right");
+    }
+}
+
+#[test]
 fn requests_do_not_share_random_numbers() {
     let (d, port) = (Dir::new(), echo());
     // The warm-up uses curl's generator, so its state is in the snapshot.

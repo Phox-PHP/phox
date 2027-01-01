@@ -3,18 +3,16 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clap::Args;
-use wasmtime::component::{HasData, Resource};
+use serde_json::{Map, Value, json};
 use wasmtime::{Result, bail, error::Context};
-use wasmtime_wasi::p2::bindings::sockets::ip_name_lookup::{
-    Host, HostResolveAddressStream, ResolveAddressStream,
-};
-use wasmtime_wasi::p2::bindings::sockets::network::{self, ErrorCode, IpAddress, Network};
-use wasmtime_wasi::p2::{DynPollable, SocketError};
-use wasmtime_wasi::sockets::{SocketAddrUse, WasiSocketsCtxView};
+use wasmtime_wasi::sockets::SocketAddrUse;
+
+use crate::http::Request;
+use crate::rules::Rules;
 
 #[derive(Args, Clone, Debug)]
 pub struct Grants {
@@ -30,9 +28,23 @@ pub struct Grants {
     #[arg(long)]
     pub allow_tmp: bool,
 
-    /// Let PHP connect to this host. Without a port, to every port.
-    #[arg(long, value_name = "HOST[:PORT]", value_delimiter = ',')]
+    /// Let PHP connect to a host, or only send HTTP requests to a site.
+    ///
+    /// `example.com:25` allows whatever PHP wants to say there. Without a port, it is for all
+    /// ports. `https://example.com` allows HTTPS to that site alone: phox reads each request,
+    /// so PHP cannot get at other sites on the same address. `https://*.example.com` and
+    /// `https://*` are for many sites, but only those with a public address.
+    #[arg(long, value_name = "HOST[:PORT]|URL", value_delimiter = ',')]
     pub allow_net: Vec<NetGrant>,
+
+    /// Let PHP turn off the certificate check for this host. phox checks anyway for others.
+    #[arg(long, value_name = "HOST", value_delimiter = ',')]
+    pub allow_insecure_tls: Vec<HostPattern>,
+
+    /// Ask the rules in this JavaScript file about each connection and each request to a site.
+    /// They can only forbid what is granted. Without an answer from them, it is forbidden.
+    #[arg(long, value_name = "FILE")]
+    pub rules: Option<PathBuf>,
 
     /// Let PHP use a database, by this name instead of a host: `mysql:host=NAME`. The variable
     /// holds `mysql://user:password@host:port/database`, and PHP does not get to see that.
@@ -92,9 +104,92 @@ pub fn canonical_dir(dir: &Path) -> Result<PathBuf> {
     Ok(real)
 }
 
+/// A host by name or address, `*.example.com` for all names below one, or `*` for all names.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostPattern(String);
+
+impl HostPattern {
+    /// `name` is as `normalize` returns it.
+    pub fn matches(&self, name: &str) -> bool {
+        match self.0.strip_prefix('*') {
+            Some(end) => name.len() > end.len() && name.ends_with(end) && name.parse::<IpAddr>().is_err(),
+            None => self.0 == name,
+        }
+    }
+
+    fn is_wildcard(&self) -> bool {
+        self.0.starts_with('*')
+    }
+}
+
+impl std::str::FromStr for HostPattern {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let host = normalize(s);
+        let fixed = match host.strip_prefix('*') {
+            Some("") => return Ok(Self(host)),
+            Some(end) => end.strip_prefix('.').ok_or("a * stands for whole parts of a name, as in *.example.com")?,
+            None => &host,
+        };
+        let is_name = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b));
+        if fixed.is_empty() || !is_name(fixed) && fixed.parse::<IpAddr>().is_err() {
+            return Err(format!("{s:?} is not a host"));
+        }
+        Ok(Self(host))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scheme {
+    Http,
+    Https,
+}
+
+impl Scheme {
+    pub fn port(self) -> u16 {
+        match self {
+            Scheme::Http => 80,
+            Scheme::Https => 443,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Scheme::Http => "http",
+            Scheme::Https => "https",
+        }
+    }
+}
+
+/// One site: what comes before the path in a URL.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Origin {
+    pub scheme: Scheme,
+    pub host: String,
+    pub port: u16,
+}
+
+impl Origin {
+    /// As in a Host header.
+    pub fn authority(&self) -> String {
+        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
+        if self.port == self.scheme.port() { host } else { format!("{host}:{}", self.port) }
+    }
+}
+
+impl std::fmt::Display for Origin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}://{}", self.scheme.name(), self.authority())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct NetGrant {
-    host: String,
+    /// Only HTTP requests, and of this kind.
+    scheme: Option<Scheme>,
+    host: HostPattern,
+    /// Always there if there is a scheme.
     port: Option<u16>,
 }
 
@@ -102,20 +197,31 @@ impl std::str::FromStr for NetGrant {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, String> {
-        let (host, port) = if let Some(rest) = s.strip_prefix('[') {
+        let (scheme, rest) = match s.split_once("://") {
+            Some(("http", rest)) => (Some(Scheme::Http), rest),
+            Some(("https", rest)) => (Some(Scheme::Https), rest),
+            Some((other, _)) => return Err(format!("phox does not know {other}://, use HOST:PORT")),
+            None => (None, s),
+        };
+        let rest = if scheme.is_some() { rest.strip_suffix('/').unwrap_or(rest) } else { rest };
+        if rest.contains('/') {
+            return Err("a grant is for a whole site, so leave out the path".into());
+        }
+        let (host, port) = if let Some(rest) = rest.strip_prefix('[') {
             let (ip, tail) = rest.split_once(']').ok_or("missing ]")?;
             (ip, tail.strip_prefix(':'))
-        } else if s.matches(':').count() == 1 {
-            let (host, port) = s.split_once(':').unwrap();
+        } else if rest.matches(':').count() == 1 {
+            let (host, port) = rest.split_once(':').unwrap();
             (host, Some(port))
         } else {
-            (s, None)
+            (rest, None)
         };
-        if host.is_empty() {
-            return Err("the host is empty".into());
-        }
         let port = port.map(|p| p.parse().map_err(|_| format!("bad port {p:?}"))).transpose()?;
-        Ok(Self { host: normalize(host), port })
+        let host: HostPattern = host.parse()?;
+        if host.is_wildcard() && scheme.is_none() {
+            return Err("a * only works for sites, as in https://*.example.com".into());
+        }
+        Ok(Self { scheme, host, port: port.or(scheme.map(Scheme::port)) })
     }
 }
 
@@ -138,11 +244,41 @@ impl std::str::FromStr for DbGrant {
     }
 }
 
-pub fn normalize(host: &str) -> String {
-    host.trim_end_matches('.').to_ascii_lowercase()
+/// For text that came out of the box. It must not forge log lines or talk to the terminal.
+pub fn printable(text: &str) -> String {
+    let mut line = String::new();
+    for c in text.chars() {
+        if c.is_control() { line.extend(c.escape_default()) } else { line.push(c) }
+    }
+    line
 }
 
-/// The network rules of one instance.
+/// One way to write each host, so that they can be compared.
+pub fn normalize(host: &str) -> String {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host.parse::<IpAddr>().map_or(host, |ip| ip.to_canonical().to_string())
+}
+
+/// What may go through a connection.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Access {
+    Anything,
+    /// HTTP requests to these sites.
+    Sites(Vec<Origin>),
+}
+
+/// A grant, for one name that it covers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Granted {
+    name: String,
+    scheme: Option<Scheme>,
+    port: Option<u16>,
+    /// By a wildcard. The operator had the internet in mind, and not whatever a stranger's DNS
+    /// server says, such as 127.0.0.1 or an address that only this machine can reach.
+    public_only: bool,
+}
+
+/// What one instance may do on the network.
 ///
 /// PHP connects to addresses, but people grant names. So an address is only allowed if it
 /// was granted literally, or if phox itself resolved a granted name to it. What a name means
@@ -150,120 +286,190 @@ pub fn normalize(host: &str) -> String {
 #[derive(Default)]
 pub struct NetPolicy {
     grants: Vec<NetGrant>,
-    resolved: Mutex<Vec<(IpAddr, Option<u16>)>>,
+    resolved: Mutex<Vec<(IpAddr, Granted)>>,
+    rules: Option<Arc<Rules>>,
+    /// The request that PHP works on, and what the rules said about connections it wanted.
+    subject: Mutex<Value>,
+    answers: Mutex<HashMap<(String, u16), bool>>,
 }
 
 impl NetPolicy {
-    pub fn new(grants: &[NetGrant]) -> Self {
-        let policy = Self { grants: grants.to_vec(), resolved: Mutex::default() };
+    /// With a wildcard, a script can look up as many names as it likes.
+    const MAX_NAMES: usize = 1000;
+
+    pub fn new(grants: &[NetGrant], rules: Option<Arc<Rules>>) -> Self {
+        let policy = Self { grants: grants.to_vec(), rules, ..Self::default() };
         // This name has a fixed meaning (RFC 6761), and curl does not ask anyone for it.
-        let ports = policy.ports_of("localhost");
-        policy.learn(Ipv4Addr::LOCALHOST.into(), &ports);
-        policy.learn(Ipv6Addr::LOCALHOST.into(), &ports);
+        let localhost = policy.granted("localhost");
+        policy.learn(Ipv4Addr::LOCALHOST.into(), &localhost);
+        policy.learn(Ipv6Addr::LOCALHOST.into(), &localhost);
+        // An address needs no lookup at all.
+        for grant in grants {
+            if let Ok(ip) = grant.host.0.parse::<IpAddr>() {
+                policy.learn(ip, &policy.granted(&grant.host.0));
+            }
+        }
         policy
     }
 
-    /// The ports granted for a name. Empty if the name is not granted.
-    fn ports_of(&self, name: &str) -> Vec<Option<u16>> {
-        let name = normalize(name);
-        self.grants.iter().filter(|g| g.host == name).map(|g| g.port).collect()
+    /// On whose behalf PHP acts from now on.
+    pub fn set_subject(&self, subject: Value) {
+        *self.subject.lock().unwrap() = subject;
+        self.answers.lock().unwrap().clear();
     }
 
-    fn learn(&self, ip: IpAddr, ports: &[Option<u16>]) {
+    /// Empty if the name is not granted.
+    pub fn granted(&self, name: &str) -> Vec<Granted> {
+        let name = normalize(name);
+        let grants = self.grants.iter().filter(|g| g.host.matches(&name));
+        grants
+            .map(|g| Granted { name: name.clone(), scheme: g.scheme, port: g.port, public_only: g.host.is_wildcard() })
+            .collect()
+    }
+
+    /// What is left of these after asking the rules. Comes before the lookup, as even that
+    /// tells someone something.
+    pub fn permitted(&self, mut granted: Vec<Granted>) -> Vec<Granted> {
+        // Without a port, this has to wait for the connection.
+        granted.retain(|g| g.port.is_none_or(|port| self.permits_connection(&g.name, port)));
+        granted
+    }
+
+    fn permits_connection(&self, host: &str, port: u16) -> bool {
+        let Some(rules) = &self.rules else { return true };
+        let key = (host.to_owned(), port);
+        let mut answers = self.answers.lock().unwrap();
+        if let Some(answer) = answers.get(&key) {
+            return *answer;
+        }
+        if answers.len() >= Self::MAX_NAMES {
+            return false;
+        }
+        let action = json!({ "id": "net.connect", "host": host, "port": port });
+        let answer = rules.allow(&action, &self.subject.lock().unwrap());
+        if let Err(why) = &answer {
+            self.log(&format!("connection to {host}:{port}: {why}"));
+        }
+        answers.insert(key, answer.is_ok());
+        answer.is_ok()
+    }
+
+    /// Whether the rules agree to a request that fits the grants.
+    pub fn permits_request(&self, r: &Request) -> Result<(), String> {
+        let Some(rules) = &self.rules else { return Ok(()) };
+        let (path, query) = r.target.split_at(r.target.iter().position(|b| *b == b'?').unwrap_or(r.target.len()));
+        let (path, query) = (encoded(path), encoded(query.strip_prefix(b"?").unwrap_or_default()));
+        let url = format!("{}{path}{}{query}", r.site, if query.is_empty() { "" } else { "?" });
+        let why = |why: String| format!("{} {url}: {why}", r.method);
+        // For the server, /public/../secret may be the same as /secret. A rule would not notice.
+        if has_dots(&path) {
+            return Err(why("the path has . or .. in it, or could have".into()));
+        }
+        let mut headers = Map::new();
+        for (name, value) in &r.headers {
+            let value = String::from_utf8_lossy(value);
+            match headers.entry(name.to_ascii_lowercase()).or_insert_with(|| "".into()) {
+                Value::String(all) if !all.is_empty() => *all += &format!(", {value}"),
+                all => *all = value.into(),
+            }
+        }
+        let action = json!({
+            "id": "http.request", "method": r.method, "url": url, "scheme": r.site.scheme.name(),
+            "host": r.site.host, "port": r.site.port, "path": path, "query": query, "headers": headers,
+        });
+        rules.allow(&action, &self.subject.lock().unwrap()).map_err(why)
+    }
+
+    /// Note that a name has this address. `granted` is what the functions above left of it.
+    pub fn learn(&self, ip: IpAddr, granted: &[Granted]) {
         let mut resolved = self.resolved.lock().unwrap();
-        for &port in ports {
-            if !resolved.contains(&(ip, port)) {
-                resolved.push((ip, port));
+        for g in granted.iter().filter(|g| !g.public_only || is_public(ip)) {
+            let new = (ip, g.clone());
+            if resolved.len() < Self::MAX_NAMES && !resolved.contains(&new) {
+                resolved.push(new);
             }
         }
     }
 
+    /// What PHP may do at an address, if anything.
+    pub fn access(&self, addr: SocketAddr) -> Option<Access> {
+        let ip = addr.ip().to_canonical();
+        let resolved = self.resolved.lock().unwrap();
+        let mut sites = Vec::new();
+        for (_, g) in resolved.iter().filter(|(i, g)| *i == ip && g.port.is_none_or(|p| p == addr.port())) {
+            if !self.permits_connection(&g.name, addr.port()) {
+                continue;
+            }
+            match g.scheme {
+                Some(scheme) => sites.push(Origin { scheme, host: g.name.clone(), port: addr.port() }),
+                None => return Some(Access::Anything),
+            }
+        }
+        (!sites.is_empty()).then_some(Access::Sites(sites))
+    }
+
+    /// Tell the operator what was refused. The app may not show it to anyone.
+    pub fn log(&self, why: &str) {
+        eprintln!("phox: refused: {}", printable(why));
+    }
+
     pub fn allows(&self, addr: SocketAddr, use_: SocketAddrUse) -> bool {
         match use_ {
-            SocketAddrUse::TcpConnect => {}
+            SocketAddrUse::TcpConnect => self.access(addr).is_some(),
             // The OS picks a local port for every outgoing connection, and that counts as
             // a bind. It is harmless alone: to listen takes a check of its own.
-            SocketAddrUse::TcpBind => return addr.ip().is_unspecified() && addr.port() == 0,
-            _ => return false, // no listening, no UDP
+            SocketAddrUse::TcpBind => addr.ip().is_unspecified() && addr.port() == 0,
+            _ => false, // no listening, no UDP
         }
-        let ip = addr.ip().to_canonical();
-        let port_ok = |port: Option<u16>| port.is_none_or(|p| p == addr.port());
-        self.grants.iter().any(|g| g.host.parse() == Ok(ip) && port_ok(g.port))
-            || self.resolved.lock().unwrap().iter().any(|&(i, p)| i == ip && port_ok(p))
     }
 }
 
-/// Replaces wasmtime-wasi's all-or-nothing DNS with one that asks the policy.
-pub struct Dns<'a> {
-    pub sockets: WasiSocketsCtxView<'a>,
-    pub policy: &'a NetPolicy,
-    pub pending: &'a mut HashMap<u32, Vec<Option<u16>>>,
+/// As it would be in a URL: everything but ASCII is in the form of %C3.
+fn encoded(target: &[u8]) -> String {
+    target.iter().map(|b| if b.is_ascii() { char::from(*b).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-pub struct HasDns;
-impl HasData for HasDns {
-    type Data<'a> = Dns<'a>;
-}
-
-impl Host for Dns<'_> {
-    fn resolve_addresses(
-        &mut self,
-        network: Resource<Network>,
-        name: String,
-    ) -> Result<Resource<ResolveAddressStream>, SocketError> {
-        let ports = self.policy.ports_of(&name);
-        // Literal addresses need no lookup, and connect() checks them anyway.
-        if ports.is_empty() && name.parse::<IpAddr>().is_err() {
-            return Err(ErrorCode::AccessDenied.into());
+/// Could a part of the path mean "here" or "up", for any kind of server? They disagree about
+/// backslashes, about what comes after a semicolon, and about when to decode.
+fn has_dots(path: &str) -> bool {
+    let mut path = path.to_owned();
+    // Decoding until nothing changes could take a script's path hours.
+    for _ in 0..4 {
+        if path.split(['/', '\\']).any(|part| matches!(part.split(';').next(), Some("." | ".."))) {
+            return true;
         }
-        let stream = Host::resolve_addresses(&mut self.sockets, network, name)?;
-        self.pending.insert(stream.rep(), ports);
-        Ok(stream)
-    }
-}
-
-impl HostResolveAddressStream for Dns<'_> {
-    fn resolve_next_address(
-        &mut self,
-        stream: Resource<ResolveAddressStream>,
-    ) -> Result<Option<IpAddress>, SocketError> {
-        let rep = stream.rep();
-        let next = HostResolveAddressStream::resolve_next_address(&mut self.sockets, stream)?;
-        if let (Some(ip), Some(ports)) = (&next, self.pending.get(&rep)) {
-            let ip = match *ip {
-                IpAddress::Ipv4((a, b, c, d)) => IpAddr::from([a, b, c, d]),
-                IpAddress::Ipv6((a, b, c, d, e, f, g, h)) => IpAddr::from([a, b, c, d, e, f, g, h]),
-            };
-            self.policy.learn(ip.to_canonical(), ports);
+        let decoded = crate::web::percent_decode(&path);
+        if decoded == path {
+            return false;
         }
-        Ok(next)
+        path = decoded;
     }
-
-    fn subscribe(&mut self, stream: Resource<ResolveAddressStream>) -> Result<Resource<DynPollable>> {
-        HostResolveAddressStream::subscribe(&mut self.sockets, stream)
-    }
-
-    async fn drop(&mut self, stream: Resource<ResolveAddressStream>) -> Result<()> {
-        self.pending.remove(&stream.rep());
-        HostResolveAddressStream::drop(&mut self.sockets, stream).await
-    }
+    true
 }
 
-impl network::Host for Dns<'_> {
-    fn convert_error_code(&mut self, error: SocketError) -> Result<ErrorCode> {
-        network::Host::convert_error_code(&mut self.sockets, error)
-    }
-    fn network_error_code(
-        &mut self,
-        error: Resource<wasmtime::Error>,
-    ) -> Result<Option<ErrorCode>> {
-        network::Host::network_error_code(&mut self.sockets, error)
-    }
-}
-
-impl network::HostNetwork for Dns<'_> {
-    fn drop(&mut self, network: Resource<Network>) -> Result<()> {
-        network::HostNetwork::drop(&mut self.sockets, network)
+/// An address that anyone on the internet could connect to as well.
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !(a == 0 // this network
+                || a == 100 && b & 0xc0 == 64 // the provider's
+                || a == 192 && b == 0 && c == 0 // protocols
+                || a == 198 && b & 0xfe == 18 // benchmarks
+                || a >= 224 // multicast and reserved
+                || ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_documentation())
+        }
+        IpAddr::V6(ip) => {
+            let s = ip.segments();
+            let v4 = |high: u16, low: u16| is_public(IpAddr::V4(((high as u32) << 16 | low as u32).into()));
+            match s {
+                [0x64, 0xff9b, 0, 0, 0, 0, high, low] => v4(high, low), // NAT64
+                [0x2002, high, low, ..] => v4(high, low),               // 6to4
+                [0x2001, b, ..] => b >= 0x200 && b != 0xdb8,            // protocols, documentation
+                [0x3fff, b, ..] => b >= 0x1000,                         // documentation
+                _ => s[0] & 0xe000 == 0x2000,                           // all that was given out so far
+            }
+        }
     }
 }
 
@@ -272,7 +478,7 @@ mod tests {
     use super::*;
 
     fn policy(grants: &[&str]) -> NetPolicy {
-        NetPolicy::new(&grants.iter().map(|g| g.parse().unwrap()).collect::<Vec<_>>())
+        NetPolicy::new(&grants.iter().map(|g| g.parse().unwrap()).collect::<Vec<_>>(), None)
     }
     fn connect(p: &NetPolicy, addr: &str) -> bool {
         p.allows(addr.parse().unwrap(), SocketAddrUse::TcpConnect)
@@ -282,7 +488,7 @@ mod tests {
     fn nothing_is_allowed_by_default() {
         let p = policy(&[]);
         assert!(!connect(&p, "127.0.0.1:80"));
-        assert!(p.ports_of("example.com").is_empty());
+        assert!(p.granted("example.com").is_empty());
     }
 
     #[test]
@@ -301,11 +507,69 @@ mod tests {
     fn names_only_count_once_phox_resolved_them() {
         let p = policy(&["DB.internal:5432"]);
         assert!(!connect(&p, "10.1.1.1:5432"));
-        p.learn("10.1.1.1".parse().unwrap(), &p.ports_of("db.internal."));
+        p.learn("10.1.1.1".parse().unwrap(), &p.granted("db.internal."));
         assert!(connect(&p, "10.1.1.1:5432"));
         assert!(!connect(&p, "10.1.1.1:22"));
-        assert!(p.ports_of("db.internal.evil.com").is_empty());
+        assert!(p.granted("db.internal.evil.com").is_empty());
         assert!(!connect(&p, "127.0.0.1:5432"));
+    }
+
+    #[test]
+    fn a_site_is_all_that_its_address_is_good_for() {
+        let p = policy(&["https://a.example", "http://b.example:8080/", "https://[2001:DB8:0::1]"]);
+        let ip = "192.0.2.1".parse().unwrap();
+        p.learn(ip, &p.granted("A.example"));
+        p.learn(ip, &p.granted("b.example"));
+        let sites = |addr: &str| match p.access(addr.parse().unwrap()) {
+            Some(Access::Sites(sites)) => sites.iter().map(Origin::to_string).collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(sites("192.0.2.1:443"), ["https://a.example"]);
+        assert_eq!(sites("192.0.2.1:8080"), ["http://b.example:8080"]);
+        assert_eq!(sites("[2001:db8::1]:443"), ["https://[2001:db8::1]"]);
+        assert!(!connect(&p, "192.0.2.1:80"));
+    }
+
+    #[test]
+    fn grants_that_make_no_sense_are_refused() {
+        for bad in ["", ":80", "https://", "https://a/b", "https://a/b/", "ftp://a", "a/b", "*", "*.a:80", "https://*a", "a b", "https://u@a", "a:x", "https://a:0x50"] {
+            assert!(bad.parse::<NetGrant>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_wildcard_is_for_names_with_a_public_address() {
+        let p = policy(&["https://*.example.com", "https://intra.example.com"]);
+        assert!(p.granted("example.com").is_empty() && p.granted("evilexample.com").is_empty());
+        let learned = |name: &str, ip: &str| {
+            let before = p.resolved.lock().unwrap().len();
+            p.learn(ip.parse().unwrap(), &p.granted(name));
+            p.resolved.lock().unwrap().len() > before
+        };
+        for private in [
+            "127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0",
+            "224.0.0.1", "255.255.255.255", "::1", "::", "fe80::1", "fc00::1", "fd00:ec2::254", "ff02::1",
+            "64:ff9b::7f00:1", "2002:7f00:1::", "2001::1",
+        ] {
+            assert!(!learned("a.example.com", private), "{private}");
+        }
+        for public in ["1.1.1.1", "172.32.0.1", "2606:4700:4700::1111", "2001:4860:4860::8888", "64:ff9b::101:101"] {
+            assert!(learned("a.b.example.com", public), "{public}");
+        }
+        // Named in full, a private address is fine.
+        assert!(learned("intra.example.com", "10.0.0.1"));
+        // An address is not a name.
+        assert!(policy(&["https://*"]).granted("1.1.1.1").is_empty());
+    }
+
+    #[test]
+    fn paths_that_go_up_are_noticed() {
+        for bad in ["/..", "/a/../b", "/a/./b", "/a/%2e%2E/b", "/a/%2e./b", "/a/..%2fb", "/a\\..\\b", "/a/..;x/b", "/%252e%252e/b", "/a/..%5cb", ".", "/%252525252525"] {
+            assert!(has_dots(bad), "{bad}");
+        }
+        for good in ["/", "/a/...", "/.well-known/x", "/a..b", "/a;..", "/100%", "/a%2fb", "/%25", "/v1.2/"] {
+            assert!(!has_dots(good), "{good}");
+        }
     }
 
     #[test]

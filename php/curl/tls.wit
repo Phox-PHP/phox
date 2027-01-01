@@ -1,0 +1,67 @@
+/// What curl asks of phox besides plain WASI.
+package phox:tls@0.1.0;
+
+/// TLS, done by phox. It encrypts, checks the certificate and keeps the keys. curl opens the
+/// connection, asks for TLS on it, and from then on sends and receives plain text. So phox sees
+/// what is said, and can hold it against what the operator allows.
+interface client {
+  /// What PHP hands over need not be UTF-8.
+  type bytes = list<u8>;
+
+  /// Four or sixteen bytes.
+  record address { ip: bytes, port: u16 }
+
+  /// An open TCP connection, by its two ends.
+  record connection { local: address, remote: address }
+
+  enum version { tls12, tls13 }
+
+  /// Files are PEM, and come as their contents.
+  record options {
+    /// Who has to be at the other end: a name or an IP address.
+    name: bytes,
+    /// Protocols to offer, the best first.
+    alpn: list<bytes>,
+    oldest: version,
+    newest: version,
+    /// Only these for their version, by their IANA numbers. phox only has good
+    /// ones, so those it does not have are ignored.
+    ciphers: list<u16>,
+    /// Only these, as in "X25519:P-256".
+    curves: option<bytes>,
+    /// Trust these authorities instead of those that phox trusts.
+    authorities: option<bytes>,
+    /// Certificates that no longer count.
+    revoked: option<bytes>,
+    /// Who curl is: a certificate and its private key.
+    identity: option<identity>,
+    /// Without these, a certificate passes that should not. The operator has to agree.
+    check-certificate: bool,
+    check-name: bool,
+    /// Start faster if there was a connection to the same server before.
+    resume: bool,
+  }
+
+  record identity { certificate: bytes, key: bytes, password: option<bytes> }
+
+  record session { version: string, cipher: string, group: string, alpn: option<bytes> }
+
+  /// What went wrong, as far as curl has a code of its own for it.
+  enum problem { certificate, authorities, revoked, identity, curves, other }
+
+  record failure { problem: problem, message: string }
+
+  start: func(c: connection, options: options) -> result<_, failure>;
+  /// Nothing yet, for as long as the connection has nothing to read.
+  finish: func(c: connection) -> result<option<session>, failure>;
+  /// The server's certificates in DER, its own first.
+  certificates: func(c: connection) -> list<bytes>;
+  /// Why the last thing that curl sent was refused.
+  refusal: func(c: connection) -> option<string>;
+  /// Say that nothing more will be sent.
+  close: func(c: connection);
+}
+
+world tls {
+  import client;
+}

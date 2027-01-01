@@ -1,6 +1,5 @@
 //! The engine, the snapshot, and the instances that requests run in.
 
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -8,20 +7,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use serde_json::json;
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
 use wasmtime::{
     Config, Enabled, Engine, InstanceAllocationStrategy, Module, PoolingAllocationConfig, Ref, Result, Store,
     StoreLimits, StoreLimitsBuilder, UpdateDeadline, bail, error::Context,
 };
-use wasmtime_wasi::p2::bindings::sockets::ip_name_lookup;
+use wasmtime_wasi::p2::bindings::sockets::{ip_name_lookup, tcp};
 use wasmtime_wasi::sockets::WasiSocketsCtxView;
 use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wizer::Wizer;
 
 use crate::changes::{Patience, Scripts};
 use crate::database::Databases;
+use crate::net::{Activity, HasNet, Net};
 use crate::parts;
-use crate::policy::{Dns, Grants, HasDns, NetPolicy};
+use crate::policy::{Grants, NetPolicy, printable};
+use crate::rules::Rules;
+use crate::tls::{self, Clients};
 
 mod bindings {
     wasmtime::component::bindgen!({
@@ -48,7 +51,8 @@ pub struct State {
     pub connections: u32,
     limits: StoreLimits,
     net: Arc<NetPolicy>,
-    lookups: HashMap<u32, Vec<Option<u16>>>,
+    clients: Arc<Clients>,
+    activity: Activity,
     ini: String,
     /// The operator's limit, then PHP's own, which can only be sooner.
     deadline: Instant,
@@ -68,12 +72,7 @@ impl bindings::phox::php::host::Host for State {
         self.ini.clone()
     }
     fn log(&mut self, message: Vec<u8>) {
-        // The script chose these bytes. They must not forge log lines or talk to the terminal.
-        let mut line = String::from("[php] ");
-        for c in String::from_utf8_lossy(&message).chars() {
-            if c.is_control() { line.extend(c.escape_default()) } else { line.push(c) }
-        }
-        eprintln!("{line}");
+        eprintln!("[php] {}", printable(&String::from_utf8_lossy(&message)));
     }
     fn set_timeout(&mut self, seconds: u32) {
         self.php_deadline = (seconds > 0).then(|| Instant::now() + Duration::from_secs(seconds.into()));
@@ -112,6 +111,8 @@ pub struct Sandbox {
     grants: Grants,
     ini: String,
     databases: Arc<Databases>,
+    clients: Arc<Clients>,
+    rules: Option<Arc<Rules>>,
     /// Requests start from this. None only until `new` is done.
     current: RwLock<Option<Arc<Start>>>,
 }
@@ -269,13 +270,19 @@ fn recycles_cleanly(engine: &Engine) -> Result<bool> {
 fn linker(engine: &Engine) -> Result<Linker<State>> {
     let mut linker = Linker::new(engine);
     wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
+    fn net(s: &mut State) -> Net<'_> {
+        Net {
+            sockets: WasiSocketsCtxView { ctx: s.wasi.sockets(), table: &mut s.table },
+            policy: &s.net,
+            clients: &s.clients,
+            activity: &mut s.activity,
+        }
+    }
     linker.allow_shadowing(true);
-    ip_name_lookup::add_to_linker::<State, HasDns>(&mut linker, |s| Dns {
-        policy: &s.net,
-        pending: &mut s.lookups,
-        sockets: WasiSocketsCtxView { ctx: s.wasi.sockets(), table: &mut s.table },
-    })?;
+    ip_name_lookup::add_to_linker::<State, HasNet>(&mut linker, net)?;
+    tcp::add_to_linker::<State, HasNet>(&mut linker, net)?;
     linker.allow_shadowing(false);
+    tls::api::add_to_linker::<State, HasNet>(&mut linker, net)?;
     Php::add_to_linker::<State, HasSelf<State>>(&mut linker, |s| s)?;
     Ok(linker)
 }
@@ -286,7 +293,7 @@ impl Sandbox {
     /// With `cache`, for a single run, the compiled result is kept in that directory. It must
     /// depend on nothing but the arguments, so not on a warm-up that ran an app.
     pub async fn new(
-        parts: &Path,
+        box_dir: &Path,
         grants: Grants,
         ini: String,
         warmup: Vec<Request>,
@@ -294,13 +301,18 @@ impl Sandbox {
         cache: Option<&Path>,
     ) -> Result<(Self, BuildTimes)> {
         let databases = Arc::new(Databases::new(&grants)?);
+        let clients = Arc::new(Clients::new(&grants.allow_insecure_tls));
         let engine = engine(&grants, cache.is_none())?;
         let linker = linker(&engine)?;
-        let parts = parts::read(parts)?;
+        let parts = parts::read(box_dir)?;
+        let rules = match &grants.rules {
+            Some(file) => Some(Arc::new(Rules::load(&box_dir.join("rules.wasm"), file, cache).await?)),
+            None => None,
+        };
         let interactive = cache.is_some();
         let current = RwLock::new(None);
         let mut sandbox =
-            Self { engine, linker, bytes: vec![], warmup, mode, interactive, grants, ini, databases, current };
+            Self { engine, linker, bytes: vec![], warmup, mode, interactive, grants, ini, databases, clients, rules, current };
 
         let cached = cache.map(|dir| {
             let mut h = std::hash::DefaultHasher::new();
@@ -450,7 +462,8 @@ impl Sandbox {
     }
 
     fn store(&self, live: bool, tmp: Option<&TempDir>) -> Result<Store<State>> {
-        let net = Arc::new(NetPolicy::new(if live { &self.grants.allow_net } else { &[] }));
+        let net = NetPolicy::new(if live { &self.grants.allow_net } else { &[] }, self.rules.clone());
+        let net = Arc::new(net);
         let mut wasi = WasiCtxBuilder::new();
         for (dir, write) in self.grants.dirs()? {
             let perms = if write { FsPerms::ReadWrite } else { FsPerms::ReadOnly };
@@ -485,7 +498,8 @@ impl Sandbox {
                 connections: 0,
                 limits: StoreLimitsBuilder::new().memory_size(self.grants.memory << 20).build(),
                 net,
-                lookups: HashMap::new(),
+                clients: self.clients.clone(),
+                activity: Activity::default(),
                 ini: self.ini.clone(),
                 deadline: Instant::now() + self.warmup_timeout(),
                 php_deadline: None,
@@ -521,6 +535,10 @@ async fn handle(
 ) -> Result<Response> {
     store.data_mut().deadline = Instant::now() + timeout;
     store.data_mut().php_deadline = None;
+    let address = request.server.iter().find(|f| f.name == "REMOTE_ADDR").map(|f| String::from_utf8_lossy(&f.value));
+    store.data().net.set_subject(json!({
+        "script": request.script, "method": request.method, "uri": request.uri, "address": address,
+    }));
     // The epoch callback ends busy PHP code. This ends a wait inside the host, such as
     // for a database that does not answer.
     match tokio::time::timeout(timeout, php.call_handle(store, request, changed)).await {

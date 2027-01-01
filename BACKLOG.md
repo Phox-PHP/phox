@@ -36,6 +36,22 @@ plugins from the admin page needs more than that, and there is no answer to that
 - **Cheaper snapshots.** The compiler starts from scratch each time, though only the data is
   new and the code is the same. Wasmtime can cache compiled functions.
 
+## Network
+
+- **TLS for PHP's own streams** (`https://` and `ssl://`, so `file_get_contents()` and mail) and for
+  database connections. `src/tls.rs` could serve both.
+- **HTTP/2** for curl. With a grant for a site, `src/http.rs` would have to read it too.
+- **WebSockets** to a granted site. After the `Upgrade`, phox could let everything through, if a
+  grant or a rule says so.
+- **Limits** on how many connections a request may open, and how many bytes it may send.
+- Less common options of curl: client certificates in PKCS#12, HTTPS proxies, `CURLOPT_ISSUERCERT`.
+
+## Rules
+
+- Actions for more than the network: databases, writing files, sending mail.
+- Read the file again when it changes.
+- A dry run that logs what rules would refuse, to write them for an existing site.
+
 ## Speed
 
 - Cloning a box made of parts takes 200 µs, and a box in one file 26 µs. Most likely that is
