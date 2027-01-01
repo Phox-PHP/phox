@@ -118,7 +118,7 @@ fn route(docroot: &Path, path: &str) -> Route {
     if index.is_file() { Route::Php(index) } else { Route::NotFound }
 }
 
-fn percent_decode(s: &str) -> String {
+pub fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -230,7 +230,10 @@ pub async fn serve(site: Arc<Site>, listen: SocketAddr) -> Result<()> {
     loop {
         let (stream, peer) = tokio::select! {
             conn = listener.accept() => match conn { Ok(c) => c, Err(_) => continue },
-            _ = tokio::signal::ctrl_c() => return Ok(()),
+            _ = tokio::signal::ctrl_c() => {
+                site.sandbox.close().await;
+                return Ok(());
+            }
         };
         let site = site.clone();
         tokio::spawn(async move {

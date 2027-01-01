@@ -1,0 +1,77 @@
+//! Runs PHP through the real binary.
+#![allow(dead_code)] // each test program uses a part of it
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+pub struct Dir(pub PathBuf);
+impl Dir {
+    pub fn new() -> Self {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!("phox-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(dir.join("app/public")).unwrap();
+        std::fs::write(dir.join("secret.txt"), "TOP SECRET").unwrap();
+        Self(dir.canonicalize().unwrap())
+    }
+    pub fn path(&self, p: &str) -> String {
+        self.0.join(p).to_str().unwrap().to_owned()
+    }
+}
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn run(dir: &Dir, args: &[&str], php: &str) -> Output {
+    let script = dir.path("app/test.php");
+    std::fs::write(&script, format!("<?php {php}")).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_phox")).arg("run").args(args).arg(script).env("TOKEN", "t0k3n").output().unwrap()
+}
+pub fn out(dir: &Dir, args: &[&str], php: &str) -> String {
+    let o = run(dir, args, php);
+    format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+}
+
+/// A site of one PHP file, warmed up with its front page.
+pub struct Server(Child, String);
+impl Server {
+    pub fn new(dir: &Dir, args: &[&str], php: &str) -> Self {
+        std::fs::write(dir.path("app/public/index.php"), format!("<?php {php}")).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_phox"))
+            .args(["serve", "--listen", "127.0.0.1:0", "--warmup", "/", "--warmup", "/", "--app", &dir.path("app")])
+            .args(args)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let addr = loop {
+            let line = lines.next().expect("phox did not start").unwrap();
+            eprintln!("{line}"); // shown if the test fails
+            if let Some((_, addr)) = line.split_once("http://") {
+                break addr.to_owned();
+            }
+        };
+        std::thread::spawn(move || lines.for_each(drop));
+        Self(child, addr)
+    }
+    pub fn get(&self, path: &str) -> String {
+        let mut s = TcpStream::connect(&self.1).unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nhost: x\r\nproxy: evil\r\nconnection: close\r\n\r\n").unwrap();
+        let mut r = String::new();
+        s.read_to_string(&mut r).unwrap();
+        r
+    }
+    pub fn body(&self, path: &str) -> String {
+        self.get(path).split_once("\r\n\r\n").unwrap().1.to_owned()
+    }
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}

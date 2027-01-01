@@ -128,9 +128,11 @@ static void phox_log(const char *message, int type)
 	phox_php_host_log(&m);
 }
 
+extern zend_module_entry phox_pdo_mysql_module;
+
 static int phox_startup(sapi_module_struct *module)
 {
-	return php_module_startup(module, NULL);
+	return php_module_startup(module, &phox_pdo_mysql_module);
 }
 
 static sapi_module_struct phox_module = {

@@ -1,3 +1,5 @@
+mod database;
+mod mysql;
 mod policy;
 mod sandbox;
 mod web;
@@ -131,8 +133,9 @@ async fn real_main() -> Result<ExitCode> {
             let wasm = cli_wasm();
             let cache = wasm.with_file_name("cache");
             let sandbox = Sandbox::new(&wasm, grants.clone(), ini, &[], Mode::Clone, Some(&cache)).await?;
-            let request = web::request("GET", "/", "", &script, script.parent().unwrap());
+            let request = web::request("GET", "/", "", &script, "/".as_ref()); // PHP_SELF is the full path
             let result = sandbox.instance().await?.handle(&request, grants.timeout()).await;
+            sandbox.close().await;
             match result {
                 Ok(response) => {
                     std::io::stdout().write_all(&response.body)?;

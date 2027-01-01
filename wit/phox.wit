@@ -35,9 +35,73 @@ interface types {
   }
 }
 
+/// Databases, as PDO needs them. Nothing here is specific to MySQL.
+///
+/// PHP never sees an address or a password. It names a database that was granted. The host logs
+/// in, keeps connections open between requests, and cleans them before anyone else gets them.
+interface database {
+  /// What PHP hands over need not be UTF-8.
+  type bytes = list<u8>;
+
+  record error { sqlstate: string, code: u32, message: bytes }
+
+  record options {
+    /// Who the app thinks it logs in as. Refused if the grant says otherwise.
+    user: option<bytes>,
+    database: option<bytes>,
+    charset: option<bytes>,
+    /// Count the rows an UPDATE matched, instead of those it changed.
+    found-rows: bool,
+    /// Accept several statements in one query.
+    multi-statements: bool,
+  }
+
+  /// `kind` and `flags` mean what the database says they mean.
+  record column { name: bytes, table: bytes, kind: u8, %flags: u16, length: u32, decimals: u8 }
+
+  /// What a statement did, if it returned no rows.
+  record effect { affected: u64, insert-id: u64 }
+
+  variant outcome { rows(list<column>), done(effect) }
+
+  variant value { null, int(s64), float(f64), text(bytes) }
+
+  /// A value in a page. Text is given by its length, and the text itself is in `page.text`.
+  variant cell { null, int(s64), float(f64), text(u32) }
+
+  /// Some rows, one after the other.
+  record page { cells: list<cell>, text: bytes, last: bool }
+
+  record prepared { id: u32, params: u16 }
+
+  record status { in-transaction: bool, warnings: u16 }
+
+  /// One thing at a time: a query is refused while rows or results of the last one are left.
+  resource connection {
+    open: static func(name: bytes, options: options) -> result<connection, error>;
+    query: func(sql: bytes) -> result<outcome, error>;
+    prepare: func(sql: bytes) -> result<prepared, error>;
+    execute: func(statement: u32, params: list<value>) -> result<outcome, error>;
+    close-statement: func(statement: u32);
+    /// More rows. With `native`, numbers come as numbers, or else as the database wrote them.
+    fetch: func(native: bool) -> result<page, error>;
+    /// Throw away the rows that are left, but not the results after them.
+    skip: func() -> result<_, error>;
+    /// The next result of a query with several, if there is one.
+    next-result: func() -> result<option<outcome>, error>;
+    /// Make a string literal, with its quotes.
+    quote: func(text: bytes) -> bytes;
+    status: func() -> status;
+    version: func() -> string;
+    /// Load and uptime in words. Asks the server, so it tells if the connection still works.
+    info: func() -> result<bytes, error>;
+  }
+}
+
 world php {
   use types.{request, response};
   import host;
+  import database;
 
   /// Start the engine (PHP's module startup). Call once.
   export init: func();

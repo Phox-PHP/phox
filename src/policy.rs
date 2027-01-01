@@ -34,6 +34,15 @@ pub struct Grants {
     #[arg(long, value_name = "HOST[:PORT]", value_delimiter = ',')]
     pub allow_net: Vec<NetGrant>,
 
+    /// Let PHP use a database, by this name instead of a host: `mysql:host=NAME`. The variable
+    /// holds `mysql://user:password@host:port/database`, and PHP does not get to see that.
+    #[arg(long, value_name = "NAME=VARIABLE", value_delimiter = ',')]
+    pub allow_db: Vec<DbGrant>,
+
+    /// Connections to keep to one database, for all requests together.
+    #[arg(long, value_name = "N", default_value_t = 16, value_parser = clap::value_parser!(u32).range(1..=10_000))]
+    pub db_connections: u32,
+
     /// Let PHP see this environment variable.
     #[arg(long, value_name = "NAME", value_delimiter = ',')]
     pub allow_env: Vec<String>,
@@ -107,7 +116,26 @@ impl std::str::FromStr for NetGrant {
     }
 }
 
-fn normalize(host: &str) -> String {
+#[derive(Clone, Debug)]
+pub struct DbGrant {
+    pub name: String,
+    pub variable: String,
+}
+
+impl std::str::FromStr for DbGrant {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.split_once('=') {
+            Some((name, variable)) if !name.is_empty() && !variable.is_empty() => {
+                Ok(Self { name: normalize(name), variable: variable.into() })
+            }
+            _ => Err("expected NAME=VARIABLE, where the environment variable holds the address".into()),
+        }
+    }
+}
+
+pub fn normalize(host: &str) -> String {
     host.trim_end_matches('.').to_ascii_lowercase()
 }
 

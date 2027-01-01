@@ -8,7 +8,7 @@ export php_cv_shm_mmap_anon=yes      # opcache's "shared" memory is a plain allo
 export ac_cv_header_ucontext_h=yes   # php/compat/include/ucontext.h, see there
 "$PHP_SRC/configure" --host=wasm32-wasi --build=x86_64-pc-linux-gnu \
   --disable-all --enable-embed=static --disable-cgi --disable-cli --disable-phpdbg \
-  --enable-ctype --enable-filter --enable-tokenizer --enable-session --enable-fileinfo \
+  --enable-ctype --enable-filter --enable-tokenizer --enable-session --enable-fileinfo --enable-pdo \
   --enable-mbstring --disable-mbregex \
   --disable-fiber-asm --disable-zend-signals --without-pcre-jit --disable-opcache-jit \
   --disable-shared --enable-static --without-valgrind --disable-gcc-global-regs \

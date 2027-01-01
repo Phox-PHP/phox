@@ -1,75 +1,11 @@
 //! Attack the box from the inside, through the real binary. Needs .build/php.wasm.
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::io::Write;
+use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
-struct Dir(PathBuf);
-impl Dir {
-    fn new() -> Self {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!("phox-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-        std::fs::create_dir_all(dir.join("app/public")).unwrap();
-        std::fs::write(dir.join("secret.txt"), "TOP SECRET").unwrap();
-        Self(dir.canonicalize().unwrap())
-    }
-    fn path(&self, p: &str) -> String {
-        self.0.join(p).to_str().unwrap().to_owned()
-    }
-}
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn run(dir: &Dir, args: &[&str], php: &str) -> Output {
-    let script = dir.path("app/test.php");
-    std::fs::write(&script, format!("<?php {php}")).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_phox")).arg("run").args(args).arg(script).env("TOKEN", "t0k3n").output().unwrap()
-}
-fn out(dir: &Dir, args: &[&str], php: &str) -> String {
-    let o = run(dir, args, php);
-    format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
-}
-
-struct Server(Child, String);
-impl Server {
-    fn new(dir: &Dir, args: &[&str], php: &str) -> Self {
-        std::fs::write(dir.path("app/public/index.php"), format!("<?php {php}")).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_phox"))
-            .args(["serve", "--listen", "127.0.0.1:0", "--warmup", "/", "--warmup", "/", "--app", &dir.path("app")])
-            .args(args)
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
-        let addr = loop {
-            let line = lines.next().expect("phox did not start").unwrap();
-            if let Some((_, addr)) = line.split_once("http://") {
-                break addr.to_owned();
-            }
-        };
-        std::thread::spawn(move || lines.for_each(drop));
-        Self(child, addr)
-    }
-    fn get(&self, path: &str) -> String {
-        let mut s = TcpStream::connect(&self.1).unwrap();
-        write!(s, "GET {path} HTTP/1.1\r\nhost: x\r\nproxy: evil\r\nconnection: close\r\n\r\n").unwrap();
-        let mut r = String::new();
-        s.read_to_string(&mut r).unwrap();
-        r
-    }
-}
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+mod common;
+use common::{Dir, Server, out, run};
 
 #[test]
 fn files_outside_the_grants_do_not_exist() {
@@ -175,22 +111,21 @@ fn requests_share_nothing() {
             case '/stack': $a = []; for ($i = 0; $i < 200000; $i++) $a = [$a]; serialize($a);
             case '/loop': while (true);
         }"#);
-    let body = |p: &str| s.get(p).split_once("\r\n\r\n").unwrap().1.to_owned();
     for _ in 0..5 {
-        assert_eq!(body("/n"), "1142false");
+        assert_eq!(s.body("/n"), "1142false");
     }
     let random: Vec<Vec<String>> = (0..20)
-        .map(|_| body("/r").trim_matches(['[', ']']).split(',').map(str::to_owned).collect())
+        .map(|_| s.body("/r").trim_matches(['[', ']']).split(',').map(str::to_owned).collect())
         .collect();
     for column in 0..6 {
         let unique: std::collections::HashSet<_> = random.iter().map(|r| &r[column]).collect();
         assert_eq!(unique.len(), random.len(), "column {column} repeats: {random:?}");
     }
-    assert_ne!(body("/hits"), "0", "the snapshot has no warm opcache");
+    assert_ne!(s.body("/hits"), "0", "the snapshot has no warm opcache");
     // One request dies, the others do not notice.
     assert!(s.get("/stack").starts_with("HTTP/1.1 500"));
     assert!(s.get("/loop").starts_with("HTTP/1.1 504"));
-    assert_eq!(body("/n"), "1142false");
+    assert_eq!(s.body("/n"), "1142false");
 }
 
 #[test]

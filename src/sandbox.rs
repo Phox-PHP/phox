@@ -18,15 +18,19 @@ use wasmtime_wasi::sockets::WasiSocketsCtxView;
 use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wizer::Wizer;
 
+use crate::database::Databases;
 use crate::policy::{Dns, Grants, HasDns, NetPolicy};
 
 mod bindings {
     wasmtime::component::bindgen!({
         path: "wit",
         world: "php",
+        imports: { "phox:php/database": async | trappable },
         exports: { default: async },
+        with: { "phox:php/database.connection": crate::database::Connection },
     });
 }
+pub use bindings::phox::php::database as db;
 pub use bindings::phox::php::types::{Field, Request, Response};
 use bindings::{Php, PhpPre};
 
@@ -34,9 +38,12 @@ use bindings::{Php, PhpPre};
 const TICK: Duration = Duration::from_millis(5);
 
 /// Everything the host knows about one instance.
-struct State {
+pub struct State {
     wasi: WasiCtx,
-    table: ResourceTable,
+    pub table: ResourceTable,
+    pub databases: Arc<Databases>,
+    /// How many connections to databases this instance has open.
+    pub connections: u32,
     limits: StoreLimits,
     net: Arc<NetPolicy>,
     lookups: HashMap<u32, Vec<Option<u16>>>,
@@ -99,6 +106,7 @@ pub struct Sandbox {
     interactive: bool,
     grants: Grants,
     ini: String,
+    databases: Arc<Databases>,
     pub built: BuildTimes,
 }
 
@@ -269,6 +277,7 @@ impl Sandbox {
         mode: Mode,
         cache: Option<&Path>,
     ) -> Result<Self> {
+        let databases = Arc::new(Databases::new(&grants)?);
         let engine = engine(&grants, cache.is_none())?;
         let linker = linker(&engine)?;
         let bytes = std::fs::read(wasm).with_context(|| format!("cannot read {}", wasm.display()))?;
@@ -285,12 +294,12 @@ impl Sandbox {
             // directory can run code as us, so it has to be as private as phox itself.
             let component = unsafe { Component::deserialize_file(&engine, file)? };
             let pre = PhpPre::new(linker.instantiate_pre(&component)?)?;
-            return Ok(Self { pre, engine, snapshotted: mode == Mode::Clone, interactive: cache.is_some(), grants, ini, built });
+            return Ok(Self { pre, engine, snapshotted: mode == Mode::Clone, interactive: cache.is_some(), grants, ini, databases, built });
         }
 
         let start = Instant::now();
         let bytes = if mode == Mode::Clone {
-            let mut store = store(&engine, &grants, &ini, false, false, None)?;
+            let mut store = store(&engine, &grants, &ini, &databases, false, false, None)?;
             let snapshot = Wizer::new()
                 .init_func("seal")
                 .keep_init_func(true) // the component still refers to it
@@ -329,17 +338,22 @@ impl Sandbox {
         // SAFETY: no preconditions.
         unsafe { libc::malloc_trim(0) };
         let pre: InstancePre<State> = linker.instantiate_pre(&component)?;
-        Ok(Self { pre: PhpPre::new(pre)?, engine, snapshotted: mode == Mode::Clone, interactive: cache.is_some(), grants, ini, built })
+        Ok(Self { pre: PhpPre::new(pre)?, engine, snapshotted: mode == Mode::Clone, interactive: cache.is_some(), grants, ini, databases, built })
     }
 
     pub async fn instance(&self) -> Result<Instance> {
         let tmp = if self.grants.allow_tmp { Some(TempDir::new()?) } else { None };
-        let mut store = store(&self.engine, &self.grants, &self.ini, true, self.interactive, tmp.as_ref())?;
+        let mut store = store(&self.engine, &self.grants, &self.ini, &self.databases, true, self.interactive, tmp.as_ref())?;
         let php = self.pre.instantiate_async(&mut store).await?;
         if !self.snapshotted {
             php.call_init(&mut store).await?;
         }
         Ok(Instance { store, php, _tmp: tmp })
+    }
+
+    /// Wait until the databases are rid of all requests.
+    pub async fn close(&self) {
+        self.databases.close().await;
     }
 }
 
@@ -360,6 +374,7 @@ fn store(
     engine: &Engine,
     grants: &Grants,
     ini: &str,
+    databases: &Arc<Databases>,
     live: bool,
     interactive: bool,
     tmp: Option<&TempDir>,
@@ -395,6 +410,8 @@ fn store(
         State {
             wasi: wasi.build(),
             table: ResourceTable::new(),
+            databases: databases.clone(),
+            connections: 0,
             limits: StoreLimitsBuilder::new().memory_size(grants.memory << 20).build(),
             net,
             lookups: HashMap::new(),
